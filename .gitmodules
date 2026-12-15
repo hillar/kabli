@@ -1,0 +1,3 @@
+[submodule "deps/zig-0-17-scaffold"]
+	path = deps/zig-0-17-scaffold
+	url = https://github.com/hillar/zig-0-17-scaffold

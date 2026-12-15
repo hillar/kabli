@@ -1,0 +1,56 @@
+Kabli — custom license
+
+SPDX-License-Identifier: LicenseRef-Kabli-1.0
+
+Copyright (c) 2026 Hillar Aarelaid
+
+Free for personal, non-commercial, and open software use. Commercial use is
+allowed if your annual revenue is less than the Licensor's — otherwise, get
+permission (usually by sharing a good batch of homebrew or hiring the Licensor
+for a month).
+
+This is a source-available license. It is deliberately not an OSI-approved
+open-source license, because it places a condition on commercial use.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this work and associated files (the "Work"), to use, copy, modify, merge,
+publish, distribute, and sublicense copies of the Work, subject to the
+following conditions:
+
+Fair Revenue Clause
+  You may use the Work for any purpose, including commercial use, if your
+  total annual revenue is less than that of the Licensor. Open and free
+  software projects, nonprofit organizations, educational use, and personal or
+  internal use are always permitted without restriction, regardless of the
+  Licensor's revenue. If your revenue exceeds that of the Licensor, you must
+  obtain explicit written permission before such use. Permission is typically
+  granted in exchange for fair consideration — such as a good batch of homebrew
+  or one month of consulting fees — at the Licensor's discretion.
+
+Patent Grant
+  Each contributor grants you a non-exclusive, worldwide, royalty-free patent
+  license under the contributor's essential patent claims, to make, use, sell,
+  and otherwise run, modify, and propagate the contents of the Work.
+
+Attribution
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Work.
+
+Respect for Original Work
+  Do not misrepresent the origin or authorship of the Work. Forks,
+  modifications, and derivative versions must retain visible credit to the
+  Licensor.
+
+Disclaimer
+  THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. IN NO EVENT SHALL THE
+  LICENSOR BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN
+  ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
+  CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
+
+Note on the vendored submodule
+  This repository vendors deps/zig-0-17-scaffold as a read-only git submodule.
+  That work stays licensed under the GNU General Public License v3.0 (see its
+  own LICENSE) and is not covered by the terms above. The kabli binaries are
+  built only from the source under src/, not from the submodule.

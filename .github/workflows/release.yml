@@ -1,0 +1,87 @@
+# Builds the kabli executables for Linux (static musl) and macOS on a release
+# tag and attaches them to a GitHub release: each archive bundles the README
+# and LICENSE, plus a SHA-256 manifest. A native test job gates the publish, so
+# a red build can never ship. The release notes are .github/release-notes.md
+# (no generated changelog: the notes state what runs where). workflow_dispatch
+# runs a dry build (publish is skipped because there is no tag). macOS binaries
+# are unsigned.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  ZIG: 0.17.1
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG }}
+      - run: zig fmt --check build.zig src meta
+      - run: zig build
+      - run: zig build test --summary all
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64-musl,  os: ubuntu-latest, target: x86_64-linux-musl }
+          - { name: linux-aarch64-musl, os: ubuntu-latest, target: aarch64-linux-musl }
+          - { name: macos-arm64,   os: macos-latest,  target: aarch64-macos }
+          - { name: macos-x86_64,  os: macos-latest,  target: x86_64-macos }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG }}
+      - name: Build
+        run: zig build -Doptimize=safe -Dstrip -Dtarget="${{ matrix.target }}"
+      - name: Package
+        shell: bash
+        run: |
+          ref="${GITHUB_REF_NAME//\//-}"
+          name="kabli-${ref}-${{ matrix.name }}"
+          mkdir -p "$name" dist
+          cp zig-out/bin/kabli README.md LICENSE "$name"/
+          tar -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+
+  release:
+    needs: [test, build]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Attach the builds to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+            ( cd dist && sha256sum -- *.tar.gz > "kabli-${GITHUB_REF_NAME}-sha256sums.txt" )
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+            else
+              # the job has no checkout: fetch the notes from the tagged commit
+              notes=$(mktemp)
+              gh api "repos/${GITHUB_REPOSITORY}/contents/.github/release-notes.md?ref=${GITHUB_SHA}" \
+                -H "Accept: application/vnd.github.raw" > "$notes"
+              gh release create "$GITHUB_REF_NAME" dist/* --notes-file "$notes" --repo "$GITHUB_REPOSITORY"
+              rm -f "$notes"
+            fi

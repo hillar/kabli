@@ -1,3 +1,27 @@
+# kabli
+
+AI agent runner (Zig 0.17) with safety nets against stuck AI loops:
+
+* Linux binaries are **static musl** — no libc dependency, run on Alpine and glibc.
+* macOS binaries are unsigned.
+
+## Install
+
+| platform | asset | libc |
+|---|---|---|
+| Linux x86_64 | `kabli-<tag>-linux-x86_64-musl.tar.gz` | static musl — no deps (Alpine, glibc) |
+| Linux aarch64 | `kabli-<tag>-linux-aarch64-musl.tar.gz` | static musl — no deps |
+| macOS arm64 | `kabli-<tag>-macos-arm64.tar.gz` | unsigned |
+| macOS x86_64 | `kabli-<tag>-macos-x86_64.tar.gz` | unsigned |
+
+Releases: https://github.com/hillar/kabli/releases — verify with
+`sha256sum -c kabli-<tag>-sha256sums.txt` in the download directory.
+
+Container image (multi-arch `linux/amd64`, `linux/arm64`):
+`ghcr.io/hillar/kabli:<tag>` — built from `Containerfile`, runs as uid `65532`.
+
+---
+
 Kabli (tuntud ka kui kartulikonks või kook) on Eesti traditsiooniline põllutööriist, mida kasutatakse kartulite mullast väljakaapimiseks.
 Tegemist on varre otsa kinnitatud pika, täisnurga all või konksjalt painutatud metallist harude või teraga, millega sai mugulaid mugavalt pesast kätte ilma neid vigastamata. Sõna "kabli" (omastavas kabli, osastavas kablit) tähistab murdekeeles laiemalt ka konksu või koogu kujulist tööriista.
 

@@ -1,0 +1,9 @@
+# Keeps the commit-pinned action versions fresh. The Alpine base image in the
+# Containerfile is bumped by hand: Dependabot's docker ecosystem looks for
+# files named Dockerfile* and does not scan a Containerfile.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

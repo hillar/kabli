@@ -1,0 +1,94 @@
+# Builds the runtime OCI image for linux/amd64 and linux/arm64, each on a
+# native runner (no QEMU: the image's RUN step executes in the target arch, so
+# cross-arch would need binfmt). The static musl kabli is cross-compiled per
+# arch and staged into linux/kabli before the image build. A native test step
+# gates each arch so a broken build cannot publish. A final job combines the
+# two per-arch images into one multi-arch manifest on GHCR; :latest moves only
+# for non-prerelease tags (no '-' in the tag). Each build job also runs the test
+# suite so the image is gated, not just the release archives.
+name: Image
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  ZIG: 0.17.1
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest,    target: x86_64-linux-musl }
+          - { arch: arm64, runner: ubuntu-24.04-arm, target: aarch64-linux-musl }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG }}
+      - name: Build the static ELF, test, and stage it
+        run: |
+          zig build -Doptimize=safe -Dstrip -Dtarget="${{ matrix.target }}"
+          zig build test --summary all
+          mkdir -p linux && cp zig-out/bin/kabli linux/kabli
+      - name: Podman version (install if the image lacks it)
+        shell: bash
+        run: podman --version || { sudo apt-get update && sudo apt-get install -y podman && podman --version; }
+      - name: Build the image
+        shell: bash
+        run: |
+          ref="${GITHUB_REF_NAME//\//-}"
+          echo "REF=${ref}" >> "$GITHUB_ENV"
+          podman build -f Containerfile \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            -t "kabli:${ref}-${{ matrix.arch }}" .
+      - name: Smoke test (startup, and a write to $HOME)
+        shell: bash
+        run: |
+          podman run --rm "kabli:${REF}-${{ matrix.arch }}" --version
+          podman run --rm --entrypoint sh "kabli:${REF}-${{ matrix.arch }}" \
+            -c 'mkdir -p ~/.kabli/sessions && touch ~/.kabli/sessions/ok'
+      - name: Push the per-arch image
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          echo "${GITHUB_TOKEN}" | podman login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          podman push "kabli:${REF}-${{ matrix.arch }}" \
+            "ghcr.io/${GITHUB_REPOSITORY,,}:${REF}-${{ matrix.arch }}"
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Podman version (install if the image lacks it)
+        shell: bash
+        run: podman --version || { sudo apt-get update && sudo apt-get install -y podman && podman --version; }
+      - name: Combine the per-arch images into a multi-arch manifest
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ref="${GITHUB_REF_NAME//\//-}"
+          img="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "${GITHUB_TOKEN}" | podman login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          podman manifest create "${img}:${ref}"
+          podman manifest add "${img}:${ref}" "docker://${img}:${ref}-amd64"
+          podman manifest add "${img}:${ref}" "docker://${img}:${ref}-arm64"
+          podman manifest push --all "${img}:${ref}" "docker://${img}:${ref}"
+          case "${ref}" in
+            *-*) : ;;                                   # prerelease: leave :latest
+            *) podman manifest push --all "${img}:${ref}" "docker://${img}:latest" ;;
+          esac
