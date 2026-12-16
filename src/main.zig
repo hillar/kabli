@@ -255,6 +255,20 @@ pub fn yoloFrom(flag: bool, cfg: config.Config) bool {
     return flag or cfg.yolo;
 }
 
+/// The process-wide dumpable-hardening outcome, set once after the key is
+/// read (`tools_shell.hardenProcess`). Null until then; a later warning asks
+/// whether the /proc/<ppid>/environ route to the key is closed.
+var g_dumpable: ?tools_shell.Dumpable = null;
+
+/// hardenOnce — run the dumpable hardening at most once per process, after
+/// the key has been resolved. Safe to call from every mode's startup path.
+pub fn hardenOnce() tools_shell.Dumpable {
+    if (g_dumpable) |d| return d;
+    const d = tools_shell.hardenProcess();
+    g_dumpable = d;
+    return d;
+}
+
 /// checks are exec-only; other modes warn that they are ignored here
 /// (the warning is tested verbatim in e2e).
 pub fn warnExecOnly(cfg: config.Config) void {
@@ -3050,6 +3064,9 @@ fn runExec(
     };
     if (config.api_key_file_warn(a, &key_cfg, io)) |w| eprint("{s}\n", .{w});
     if (config.cleartextKeyWarning(ep.base, exec_key)) |w| eprint("{s}\n", .{w});
+    // the key has been read: clear the dumpable flag so a same-user shell
+    // child cannot read it back out of /proc/<ppid>/environ (Linux).
+    _ = hardenOnce();
     // the engine masks secrets from its cfg; carry the resolved key so a
     // file-sourced (or env) key is masked the same as before.
     exec_cfg.api_key_resolved = key_cfg.api_key_resolved;
@@ -3399,6 +3416,7 @@ fn runAcp(
         return 1;
     };
     if (config.api_key_file_warn(a, &key_cfg, io)) |w| eprint("{s}\n", .{w});
+    _ = hardenOnce();
     const skills_res = skills.loadSkills(a, cfg.skill_paths) catch |e| {
         eprint("Error: --skill: {s}\n", .{@errorName(e)});
         return 1;
@@ -3491,6 +3509,7 @@ fn runRepl(
         return 1;
     };
     if (config.cleartextKeyWarning(ep.base, exec_key)) |w| outErr2(io, try a.print("{s}\n", .{w}));
+    _ = hardenOnce();
 
     const http = try a.create(client.HttpClientPost);
     http.* = client.HttpClientPost.init(a, io, exec_key, cfg.tuning);

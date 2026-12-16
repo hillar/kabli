@@ -888,6 +888,26 @@ pub fn spawnOrphanReaper() void {
     };
 }
 
+// Credential hardening: make this process non-dumpable, so a same-user child
+// (the persistent shell, the agent's commands) cannot read the parent's
+// environ through /proc/<ppid>/environ. proc(5): a non-dumpable process's
+// /proc files are owned by root and same-user ptrace is refused. The flag
+// resets on exec, and kabli itself never execs, so it holds for the process
+// lifetime while the shell children (which exec) stay normal. Linux only:
+// prctl(PR_SET_DUMPABLE) has no equivalent that matters here on macOS.
+pub const Dumpable = enum { ok, failed, not_linux };
+
+/// hardenProcess — clear the process's dumpable flag once, after the key has
+/// been read. Returns what happened so a later warning can say whether the
+/// /proc/<ppid>/environ route is closed. Failure is not fatal: the caller
+/// keeps running, and the open-shell warning names the key as reachable.
+pub fn hardenProcess() Dumpable {
+    if (@import("builtin").target.os.tag != .linux) return .not_linux;
+    const PR_SET_DUMPABLE: std.os.linux.PR = .SET_DUMPABLE;
+    _ = std.posix.prctl(PR_SET_DUMPABLE, .{@as(usize, 0)}) catch return .failed;
+    return .ok;
+}
+
 // /500 — the tool text the model sees every session;
 // timeout_secs=0 clamps to 1 (not the 30 s default).
 test "shell tool text and timeout 0 clamps to one second" {
@@ -1161,4 +1181,27 @@ test "shell: a command that ends in a cut multibyte char yields valid UTF-8" {
     // print a 2-byte char's first byte only (é = C3 A9), then stop.
     const res = try ShellTool.tool().run("{\"command\":\"printf '\\303'\"}", &eng, a);
     try testing.expect(std.unicode.utf8ValidateSlice(res.content));
+}
+
+test "hardenProcess: a non-dumpable process hides its environ from a same-user child" {
+    // Skip ONLY when the prctl call itself is unavailable (not Linux, or the
+    // call failed). When it returns ok the denial is asserted — a skip on
+    // success would make the test vacuous.
+    if (hardenProcess() != .ok) return error.SkipZigTest;
+    // The parent (this test process) is now non-dumpable. The shell child
+    // inherits PPID = this process; its own exec resets ITS dumpable flag to
+    // normal, so it reads its own environ but not the parent's.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t = std.Io.Threaded.init(a, .{});
+    defer t.deinit();
+    const io = t.io();
+    var sh = Shell{};
+    defer sh.reset(io);
+    var eng = mkEng(a, io, &sh, "/tmp");
+    eng.session_dir = "/tmp";
+    const res = try ShellTool.tool().run("{\"command\":\"cat /proc/$PPID/environ >/dev/null; echo rc=$?\"}", &eng, a);
+    try testing.expect(std.mem.indexOf(u8, res.content, "Permission denied") != null);
+    try testing.expect(std.mem.indexOf(u8, res.content, "rc=1") != null);
 }
