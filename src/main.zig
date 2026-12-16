@@ -289,6 +289,20 @@ pub fn shellOpenWarning(with_key_caveat: bool) []const u8 {
     return base ++ "warning: the shell runs as this user: the key is reachable (api_key_file path, best-effort shell guard); PR_SET_DUMPABLE is not active here, so /proc/<ppid>/environ is readable too. The container/gateway is the real boundary.\n";
 }
 
+/// The first stderr line of an `exec` run: the policy posture at a glance.
+/// The trailing clause is only present when no report schema was given,
+/// because a budget stop (exit 4) is silent without one — no report tool, no
+/// extra final request, no assistant text. A harness that expects a message
+/// on every stop should pass --report-schema.
+pub fn execSummary(a: Allocator, yolo: bool, allow_unmatched: bool, n_tool_rules: usize, has_report_schema: bool) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(a, "exec: yolo={s}, unmatched-default={s}, tool-rules={d} (file tools policy-gated){s}\n", .{
+        if (yolo) "on" else "off",
+        if (yolo and allow_unmatched) "allow" else "deny",
+        n_tool_rules,
+        if (has_report_schema) "" else ", no report schema: a budget stop (exit 4) is silent",
+    });
+}
+
 /// Whether the open-mode warning needs the key-reachability sentence: only
 /// when a key is present AND the dumpable hardening did not succeed (Linux
 /// call failed, or a non-Linux platform where it does not exist).
@@ -1607,6 +1621,7 @@ pub fn longHelp(a: Allocator) Allocator.Error![]const u8 {
     const about = "minimal (terminal) agent: the boring, inspectable, crash-tolerant, budget-capped, doing one core job predictably. A car with breaks;)";
     var out: std.ArrayList(u8) = .empty;
     try app(a, &out, "kabli — version (dev)\n{s}\n\n", .{about});
+    try out.appendSlice(a, "First time driving kabli from a script or harness? docs/FIRST-RUN.md (run shape, exit codes, extra_body, --dump-wire).\n--help below is the full reference; --how-to <probe> answers one policy question offline.\n\n");
     try out.appendSlice(a, "usage: " ++ USAGE ++ "\n\nsubcommands:\n");
     try out.appendSlice(a,
         \\ exec one-shot non-interactive task (approvals auto-deny; use --yolo to allow;
@@ -3171,14 +3186,7 @@ fn runExec(
         .mcp_ctx = reg.sessions,
     };
 
-    eprint(
-        "exec: yolo={s}, unmatched-default={s}, tool-rules={d} (file tools policy-gated)\n",
-        .{
-            if (yolo) "on" else "off",
-            if (yolo and cli.allow_unmatched) "allow" else "deny",
-            pcfg.tool_rules.len,
-        },
-    );
+    eprint("{s}", .{try execSummary(a, yolo, cli.allow_unmatched, pcfg.tool_rules.len, report_schema != null)});
     if (shellOpenFrom(cfg)) {
         const w = shellOpenWarning(openNeedsKeyCaveat(exec_key.len > 0));
         eprint("{s}", .{w});
@@ -4250,4 +4258,17 @@ test "shell mode flags: parse, placement, overrides and warning" {
     try testing.expect(std.mem.indexOf(u8, with_key, "PR_SET_DUMPABLE") != null);
     try testing.expect(std.mem.indexOf(u8, with_key, "/proc/<ppid>/environ") != null);
     try testing.expect(openNeedsKeyCaveat(false) == false);
+}
+
+test "exec summary names a missing report schema, and only then" {
+    const a = testing.allocator;
+    const bare = try execSummary(a, false, false, 0, false);
+    defer a.free(bare);
+    try testing.expectEqualStrings("exec: yolo=off, unmatched-default=deny, tool-rules=0 (file tools policy-gated), no report schema: a budget stop (exit 4) is silent\n", bare);
+    const with_schema = try execSummary(a, false, false, 0, true);
+    defer a.free(with_schema);
+    try testing.expectEqualStrings("exec: yolo=off, unmatched-default=deny, tool-rules=0 (file tools policy-gated)\n", with_schema);
+    const yolo_open = try execSummary(a, true, true, 3, true);
+    defer a.free(yolo_open);
+    try testing.expectEqualStrings("exec: yolo=on, unmatched-default=allow, tool-rules=3 (file tools policy-gated)\n", yolo_open);
 }

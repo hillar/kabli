@@ -9,6 +9,9 @@ const strings = @import("strings.zig");
 pub const HELP_LONG = (
     \\minimal (terminal) agent: the boring, inspectable, crash-tolerant, budget-capped, doing one core job predictably. A car with breaks;)
     \\
+    \\First time driving kabli from a script or harness? docs/FIRST-RUN.md (run shape, exit codes, extra_body, --dump-wire).
+    \\ --help below is the full reference; --how-to <probe> answers one policy question offline.
+    \\
     \\Usage: kabli [OPTIONS] [COMMAND]
     \\
     \\Commands:
@@ -36,11 +39,11 @@ pub const HELP_LONG = (
     \\ --stacktrace
     \\ print a full stack trace on a panic or a failed run (env KABLI_STACKTRACE=1). the shipped binary is stripped, so frames show addresses only; build with -Dstrip=false or -Doptimize=Debug for source lines. the default is a terse one-line thread-N-panic message
     \\ --dump-wire
-    \\ write each model request and its streamed reply to <session-dir>/wire-<id>-<n>.json, one file per request (env KABLI_DUMP_WIRE=1). for debugging a run against a live endpoint: the file holds the exact request body and the reply text and reasoning, with the active api key redacted. off by default; a side channel that never changes the run
+    \\ the only record of what was actually sent and what the model actually thought: each model request and its streamed reply go to <session-dir>/wire-<id>-<n>.json, one file per request (env KABLI_DUMP_WIRE=1): the exact request body (so a server-specific key in extra_body can be checked) plus the reply text and reasoning (empty reasoning = the model was not thinking). the active api key is redacted. off by default; a side channel that never changes the run
     \\ --instructions <INSTRUCTIONS>
     \\ file whose text is appended to the system message: the standing instructions for this run. Config key `instructions`; flag and file only (no env route). A missing, unreadable or empty file is a startup error (exit 2). A resumed session keeps the system message from its log and warns when these instructions differ from it
     \\ --report-schema <REPORT_SCHEMA>
-    \\ JSON Schema file for the result: the run gets a `report` tool whose parameters are this schema, validates every call inside the run, and ends on a valid one. Supported keywords: type, properties, required, enum, items, additionalProperties, description; anything else is a startup error (exit 2). Config key `report_schema`; flag and file only
+    \\ JSON Schema file for the result: the run gets a `report` tool whose parameters are this schema, validates every call inside the run, and ends on a valid one. Supported keywords: type, properties, required, enum, items, additionalProperties, description; anything else is a startup error (exit 2). Config key `report_schema`; flag and file only. WITHOUT a schema a budget stop (exit 4) produces no report and no final text: the extra request after a stop needs the report tool to exist
     \\ --check-file <CHECK_FILE>
     \\ a file of [[check]] tables (name, kind = contract | gate | flag, command, timeout_s), repeatable; joined with the config file's [[check]] tables. exec only. A contract: the command's output must stay what it was at the start. A gate: must exit 0 before a result is accepted. A flag: run at the end and recorded, never blocks. Checks run in a fresh process from the starting directory with a cleared environment, never in the agent's shell. A check that calls a project script trusts that script: guard it with a contract of its own
     \\ --session-dir <SESSION_DIR>
@@ -335,6 +338,9 @@ pub const HELP_LONG = (
 pub const HELP_BARE = (
     \\minimal (terminal) agent: the boring, inspectable, crash-tolerant, budget-capped, doing one core job predictably. A car with breaks;)
     \\
+    \\First time driving kabli from a script or harness? docs/FIRST-RUN.md (run shape, exit codes, extra_body, --dump-wire).
+    \\ --help below is the full reference; --how-to <probe> answers one policy question offline.
+    \\
     \\Usage: kabli [OPTIONS] [COMMAND]
     \\
     \\Commands:
@@ -368,13 +374,13 @@ pub const HELP_BARE = (
     \\ --stacktrace
     \\ print a full stack trace on a panic or a failed run (env KABLI_STACKTRACE=1). the shipped binary is stripped, so frames show addresses only; build with -Dstrip=false or -Doptimize=Debug for source lines. the default is a terse one-line thread-N-panic message
     \\ --dump-wire
-    \\ write each model request and its streamed reply to <session-dir>/wire-<id>-<n>.json, one file per request (env KABLI_DUMP_WIRE=1). for debugging a run against a live endpoint: the file holds the exact request body and the reply text and reasoning, with the active api key redacted. off by default; a side channel that never changes the run
+    \\ the only record of what was actually sent and what the model actually thought: each model request and its streamed reply go to <session-dir>/wire-<id>-<n>.json, one file per request (env KABLI_DUMP_WIRE=1): the exact request body (so a server-specific key in extra_body can be checked) plus the reply text and reasoning (empty reasoning = the model was not thinking). the active api key is redacted. off by default; a side channel that never changes the run
     \\
     \\ --instructions <INSTRUCTIONS>
     \\ file whose text is appended to the system message: the standing instructions for this run. Config key `instructions`; flag and file only (no env route). A missing, unreadable or empty file is a startup error (exit 2). A resumed session keeps the system message from its log and warns when these instructions differ from it
     \\
     \\ --report-schema <REPORT_SCHEMA>
-    \\ JSON Schema file for the result: the run gets a `report` tool whose parameters are this schema, validates every call inside the run, and ends on a valid one. Supported keywords: type, properties, required, enum, items, additionalProperties, description; anything else is a startup error (exit 2). Config key `report_schema`; flag and file only
+    \\ JSON Schema file for the result: the run gets a `report` tool whose parameters are this schema, validates every call inside the run, and ends on a valid one. Supported keywords: type, properties, required, enum, items, additionalProperties, description; anything else is a startup error (exit 2). Config key `report_schema`; flag and file only. WITHOUT a schema a budget stop (exit 4) produces no report and no final text: the extra request after a stop needs the report tool to exist
     \\
     \\ --check-file <CHECK_FILE>
     \\ a file of [[check]] tables (name, kind = contract | gate | flag, command, timeout_s), repeatable; joined with the config file's [[check]] tables. exec only. A contract: the command's output must stay what it was at the start. A gate: must exit 0 before a result is accepted. A flag: run at the end and recorded, never blocks. Checks run in a fresh process from the starting directory with a cleared environment, never in the agent's shell. A check that calls a project script trusts that script: guard it with a contract of its own
@@ -851,11 +857,11 @@ pub const XHELP_EXEC =
     \\ --stacktrace
     \\ print a full stack trace on a panic or a failed run (env KABLI_STACKTRACE=1). the shipped binary is stripped, so frames show addresses only; build with -Dstrip=false or -Doptimize=Debug for source lines. the default is a terse one-line thread-N-panic message
     \\ --dump-wire
-    \\ write each model request and its streamed reply to <session-dir>/wire-<id>-<n>.json, one file per request (env KABLI_DUMP_WIRE=1). for debugging a run against a live endpoint: the file holds the exact request body and the reply text and reasoning, with the active api key redacted. off by default; a side channel that never changes the run
+    \\ the only record of what was actually sent and what the model actually thought: each model request and its streamed reply go to <session-dir>/wire-<id>-<n>.json, one file per request (env KABLI_DUMP_WIRE=1): the exact request body (so a server-specific key in extra_body can be checked) plus the reply text and reasoning (empty reasoning = the model was not thinking). the active api key is redacted. off by default; a side channel that never changes the run
     \\ --instructions <INSTRUCTIONS>
     \\ file whose text is appended to the system message: the standing instructions for this run. Config key `instructions`; flag and file only (no env route). A missing, unreadable or empty file is a startup error (exit 2). A resumed session keeps the system message from its log and warns when these instructions differ from it
     \\ --report-schema <REPORT_SCHEMA>
-    \\ JSON Schema file for the result: the run gets a `report` tool whose parameters are this schema, validates every call inside the run, and ends on a valid one. Supported keywords: type, properties, required, enum, items, additionalProperties, description; anything else is a startup error (exit 2). Config key `report_schema`; flag and file only
+    \\ JSON Schema file for the result: the run gets a `report` tool whose parameters are this schema, validates every call inside the run, and ends on a valid one. Supported keywords: type, properties, required, enum, items, additionalProperties, description; anything else is a startup error (exit 2). Config key `report_schema`; flag and file only. WITHOUT a schema a budget stop (exit 4) produces no report and no final text: the extra request after a stop needs the report tool to exist
     \\ --check-file <CHECK_FILE>
     \\ a file of [[check]] tables (name, kind = contract | gate | flag, command, timeout_s), repeatable; joined with the config file's [[check]] tables. exec only. A contract: the command's output must stay what it was at the start. A gate: must exit 0 before a result is accepted. A flag: run at the end and recorded, never blocks. Checks run in a fresh process from the starting directory with a cleared environment, never in the agent's shell. A check that calls a project script trusts that script: guard it with a contract of its own
     \\ --session-dir <SESSION_DIR>
@@ -915,11 +921,11 @@ pub const XHELP_REPL =
     \\ --stacktrace
     \\ print a full stack trace on a panic or a failed run (env KABLI_STACKTRACE=1). the shipped binary is stripped, so frames show addresses only; build with -Dstrip=false or -Doptimize=Debug for source lines. the default is a terse one-line thread-N-panic message
     \\ --dump-wire
-    \\ write each model request and its streamed reply to <session-dir>/wire-<id>-<n>.json, one file per request (env KABLI_DUMP_WIRE=1). for debugging a run against a live endpoint: the file holds the exact request body and the reply text and reasoning, with the active api key redacted. off by default; a side channel that never changes the run
+    \\ the only record of what was actually sent and what the model actually thought: each model request and its streamed reply go to <session-dir>/wire-<id>-<n>.json, one file per request (env KABLI_DUMP_WIRE=1): the exact request body (so a server-specific key in extra_body can be checked) plus the reply text and reasoning (empty reasoning = the model was not thinking). the active api key is redacted. off by default; a side channel that never changes the run
     \\ --instructions <INSTRUCTIONS>
     \\ file whose text is appended to the system message: the standing instructions for this run. Config key `instructions`; flag and file only (no env route). A missing, unreadable or empty file is a startup error (exit 2). A resumed session keeps the system message from its log and warns when these instructions differ from it
     \\ --report-schema <REPORT_SCHEMA>
-    \\ JSON Schema file for the result: the run gets a `report` tool whose parameters are this schema, validates every call inside the run, and ends on a valid one. Supported keywords: type, properties, required, enum, items, additionalProperties, description; anything else is a startup error (exit 2). Config key `report_schema`; flag and file only
+    \\ JSON Schema file for the result: the run gets a `report` tool whose parameters are this schema, validates every call inside the run, and ends on a valid one. Supported keywords: type, properties, required, enum, items, additionalProperties, description; anything else is a startup error (exit 2). Config key `report_schema`; flag and file only. WITHOUT a schema a budget stop (exit 4) produces no report and no final text: the extra request after a stop needs the report tool to exist
     \\ --check-file <CHECK_FILE>
     \\ a file of [[check]] tables (name, kind = contract | gate | flag, command, timeout_s), repeatable; joined with the config file's [[check]] tables. exec only. A contract: the command's output must stay what it was at the start. A gate: must exit 0 before a result is accepted. A flag: run at the end and recorded, never blocks. Checks run in a fresh process from the starting directory with a cleared environment, never in the agent's shell. A check that calls a project script trusts that script: guard it with a contract of its own
     \\ --session-dir <SESSION_DIR>
@@ -969,11 +975,11 @@ pub const XHELP_SESSIONS =
     \\ --stacktrace
     \\ print a full stack trace on a panic or a failed run (env KABLI_STACKTRACE=1). the shipped binary is stripped, so frames show addresses only; build with -Dstrip=false or -Doptimize=Debug for source lines. the default is a terse one-line thread-N-panic message
     \\ --dump-wire
-    \\ write each model request and its streamed reply to <session-dir>/wire-<id>-<n>.json, one file per request (env KABLI_DUMP_WIRE=1). for debugging a run against a live endpoint: the file holds the exact request body and the reply text and reasoning, with the active api key redacted. off by default; a side channel that never changes the run
+    \\ the only record of what was actually sent and what the model actually thought: each model request and its streamed reply go to <session-dir>/wire-<id>-<n>.json, one file per request (env KABLI_DUMP_WIRE=1): the exact request body (so a server-specific key in extra_body can be checked) plus the reply text and reasoning (empty reasoning = the model was not thinking). the active api key is redacted. off by default; a side channel that never changes the run
     \\ --instructions <INSTRUCTIONS>
     \\ file whose text is appended to the system message: the standing instructions for this run. Config key `instructions`; flag and file only (no env route). A missing, unreadable or empty file is a startup error (exit 2). A resumed session keeps the system message from its log and warns when these instructions differ from it
     \\ --report-schema <REPORT_SCHEMA>
-    \\ JSON Schema file for the result: the run gets a `report` tool whose parameters are this schema, validates every call inside the run, and ends on a valid one. Supported keywords: type, properties, required, enum, items, additionalProperties, description; anything else is a startup error (exit 2). Config key `report_schema`; flag and file only
+    \\ JSON Schema file for the result: the run gets a `report` tool whose parameters are this schema, validates every call inside the run, and ends on a valid one. Supported keywords: type, properties, required, enum, items, additionalProperties, description; anything else is a startup error (exit 2). Config key `report_schema`; flag and file only. WITHOUT a schema a budget stop (exit 4) produces no report and no final text: the extra request after a stop needs the report tool to exist
     \\ --check-file <CHECK_FILE>
     \\ a file of [[check]] tables (name, kind = contract | gate | flag, command, timeout_s), repeatable; joined with the config file's [[check]] tables. exec only. A contract: the command's output must stay what it was at the start. A gate: must exit 0 before a result is accepted. A flag: run at the end and recorded, never blocks. Checks run in a fresh process from the starting directory with a cleared environment, never in the agent's shell. A check that calls a project script trusts that script: guard it with a contract of its own
     \\ --session-dir <SESSION_DIR>
@@ -1031,11 +1037,11 @@ pub const XHELP_ACP =
     \\ --stacktrace
     \\ print a full stack trace on a panic or a failed run (env KABLI_STACKTRACE=1). the shipped binary is stripped, so frames show addresses only; build with -Dstrip=false or -Doptimize=Debug for source lines. the default is a terse one-line thread-N-panic message
     \\ --dump-wire
-    \\ write each model request and its streamed reply to <session-dir>/wire-<id>-<n>.json, one file per request (env KABLI_DUMP_WIRE=1). for debugging a run against a live endpoint: the file holds the exact request body and the reply text and reasoning, with the active api key redacted. off by default; a side channel that never changes the run
+    \\ the only record of what was actually sent and what the model actually thought: each model request and its streamed reply go to <session-dir>/wire-<id>-<n>.json, one file per request (env KABLI_DUMP_WIRE=1): the exact request body (so a server-specific key in extra_body can be checked) plus the reply text and reasoning (empty reasoning = the model was not thinking). the active api key is redacted. off by default; a side channel that never changes the run
     \\ --instructions <INSTRUCTIONS>
     \\ file whose text is appended to the system message: the standing instructions for this run. Config key `instructions`; flag and file only (no env route). A missing, unreadable or empty file is a startup error (exit 2). A resumed session keeps the system message from its log and warns when these instructions differ from it
     \\ --report-schema <REPORT_SCHEMA>
-    \\ JSON Schema file for the result: the run gets a `report` tool whose parameters are this schema, validates every call inside the run, and ends on a valid one. Supported keywords: type, properties, required, enum, items, additionalProperties, description; anything else is a startup error (exit 2). Config key `report_schema`; flag and file only
+    \\ JSON Schema file for the result: the run gets a `report` tool whose parameters are this schema, validates every call inside the run, and ends on a valid one. Supported keywords: type, properties, required, enum, items, additionalProperties, description; anything else is a startup error (exit 2). Config key `report_schema`; flag and file only. WITHOUT a schema a budget stop (exit 4) produces no report and no final text: the extra request after a stop needs the report tool to exist
     \\ --check-file <CHECK_FILE>
     \\ a file of [[check]] tables (name, kind = contract | gate | flag, command, timeout_s), repeatable; joined with the config file's [[check]] tables. exec only. A contract: the command's output must stay what it was at the start. A gate: must exit 0 before a result is accepted. A flag: run at the end and recorded, never blocks. Checks run in a fresh process from the starting directory with a cleared environment, never in the agent's shell. A check that calls a project script trusts that script: guard it with a contract of its own
     \\ --session-dir <SESSION_DIR>

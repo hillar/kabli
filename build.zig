@@ -2,7 +2,7 @@
 //!
 //! This is a Zig 0.17.x port. The 0.17.1 API facts that postdate LLM training
 //! data live in the pinned submodule `deps/zig-0-17-scaffold` (its
-//! `skills/zig-0-17/SKILL.md`), pointed at from AGENTS.md. That reference is
+//! `skills/zig-0-17/SKILL.md`), pointed at from docs/HACKING.md. That reference is
 //! read-only and NOT a build dependency: nothing here @imports it and there is
 //! no build.zig.zon, so we neither copy nor fork it — we consume it the way we
 //! consume Zig itself.

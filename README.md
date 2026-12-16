@@ -1,6 +1,10 @@
 # kabli
 
-AI agent runner (Zig 0.17) with safety nets against stuck AI loops:
+AI headless agent runner with safety nets against stuck AI loops.
+
+Driving kabli from a script, harness or another agent? Read
+[docs/FIRST-RUN.md](docs/FIRST-RUN.md) first: run shape, exit codes,
+per-model parameters (`extra_body`) and how to verify a run.
 
 * Linux binaries are **static musl** — no libc dependency, run on Alpine and glibc.
 * macOS binaries are unsigned.
@@ -75,4 +79,3 @@ Even if none of the repetition detectors catches a problem, the system has addit
 It detects the problem, interrupts it, allows one meaningful recovery attempt where appropriate, and stops if the problem continues.
 
 **In plain English: the AI is allowed to make mistakes, but it is not allowed to get stuck making the same mistake indefinitely.**
-
