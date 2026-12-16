@@ -155,6 +155,10 @@ A fuzzy signature (arguments with digits collapsed) catches small
 changes to the same command. The key `repeat_exec_limit` controls the
 shell limit.
 
+The ledger compares calls and results. It does not compare world state.
+If the model restarts a healthy service, the call and the result match.
+No guard fires. The prompt must tell the model to check the state first.
+
 ### 7.3. Consecutive failures
 
 Kabli counts failed runs of one signature across writes. Only a passing
@@ -197,3 +201,50 @@ read the key from `/proc/<ppid>/environ`.
 
 macOS has no such call. In shell mode `open`, the warning at the start
 says that the key is reachable.
+
+## 9. There is no read-only mode. The operator builds one.
+
+Kabli has no read-only switch. Every capability comes from two things:
+the tool registry (`--tools` or the config key `tools`) and
+`[[policy.tool_rules]]`. The operator sets both. Kabli enforces them.
+
+To limit a run to reads, name the read tools and allow their paths:
+
+```toml
+tools = ["read_file", "grep", "list_skills", "read_skill"]
+
+[[policy.tool_rules]]
+tool = "read_file"
+path = "/srv/app/*"
+decision = "allow"
+
+[[policy.tool_rules]]
+tool = "grep"
+path = "/srv/app/*"
+decision = "allow"
+
+[[policy.tool_rules]]
+tool = "read_skill"
+decision = "allow"
+```
+
+A tool that `--tools` does not name is not in the registry. The model
+never sees `shell`, `write_file` or `apply_patch`. A call to a tool that
+is not in the registry cannot run.
+
+Use an allow list only. Do not add a catch-all `deny` rule for `*`: deny
+outranks allow, so the catch-all denies every path.
+
+`read_file`, `grep` and `read_skill` are policy-gated. In `exec`, a path
+with no matching rule is denied. `read_skill` needs a rule even when
+`--skill` named the file. `list_skills` is not gated; the registry is its
+only limit.
+
+The deny is a pattern, not a sandbox. A read-only run still uses the
+caller's user id and the caller's network. It can read any file that
+user can read. For a hard boundary, run kabli as another user or in a
+container.
+
+The symlink trap denies a path that spells a target other than the path
+on disk. This includes a symlinked parent such as `/tmp` on macOS. Use
+the real path in a rule.

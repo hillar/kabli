@@ -84,6 +84,10 @@ it is done): that ends the run with exit 0 and `--report-out` written.
 If the model puts the answer in the report text, read the schema field,
 not the prose.
 
+`max_steps` (default 32) caps model requests. A build-heavy run can hit
+the cap and still deliver a report: exit 4 plus `--report-schema` gives
+the report. Raise `--max-steps` for those runs.
+
 ## 3. Per-model parameters live in `extra_body` → [HOWTO-THINKING.md](HOWTO-THINKING.md)
 
 kabli has no `--thinking` flag and no vendor-compat table. Whatever the
@@ -119,6 +123,15 @@ reasoning text — empty reasoning means the model was not thinking. See
   key-file check, the file-tool gate and MCP stay gated. Ask rules still
   ask in `repl`/`acp` even when open; in `exec` open they allow. Open
   mode prints one warning line at startup.
+- To limit a run to reads: name only read tools in `--tools` and allow
+  their paths in `[[policy.tool_rules]]`. See
+  [PECULIARITIES.md](PECULIARITIES.md) section 9.
+- If a run can run again on the same machine, tell the model to check the
+  current state first. Example: `--instructions verify.txt` with "Before
+  any change or restart, check the current state. If it already matches,
+  change nothing." Without that line, a run that asks to change a value
+  can restart an already healthy service. The implicit form fails; the
+  explicit form passes.
 - `--how-to '<cmd>'` / `--how-to 'read_file path'` answers "what would
   this be decided as, and what rule changes it" offline — no model call,
   same gate the run uses.
