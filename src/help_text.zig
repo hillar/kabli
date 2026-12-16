@@ -260,6 +260,15 @@ pub const HELP_LONG = (
     \\ them in the config file instead.
     \\ --yolo skip approval prompts. Config key yolo; either
     \\ surface can turn it on, neither can turn it off.
+    \\ --shell-open / --shell-gated the shell gate mode. Config key shell
+    \\ (`gated`, the default, or `open`). `open` lifts
+    \\ unmatched commands, redirect-to-file and command
+    \\ substitution; explicit deny rules, the api-key-file
+    \\ check, the file-tool gate and MCP still bind. An
+    \\ ask rule still asks where a human is attached
+    \\ (repl, acp); exec turns it into allow, like yolo.
+    \\ Set at startup only: no runtime raise, no ACP control,
+    \\ and a jooksupoiss worker is always gated.
     \\ FLAG + FILE ONLY — no KABLI_* env route.
     \\
     \\All 66 [tuning] keys are flags too — see the Tuning keys section below.
@@ -645,6 +654,15 @@ pub const HELP_BARE = (
     \\ them in the config file instead.
     \\ --yolo skip approval prompts. Config key yolo; either
     \\ surface can turn it on, neither can turn it off.
+    \\ --shell-open / --shell-gated the shell gate mode. Config key shell
+    \\ (`gated`, the default, or `open`). `open` lifts
+    \\ unmatched commands, redirect-to-file and command
+    \\ substitution; explicit deny rules, the api-key-file
+    \\ check, the file-tool gate and MCP still bind. An
+    \\ ask rule still asks where a human is attached
+    \\ (repl, acp); exec turns it into allow, like yolo.
+    \\ Set at startup only: no runtime raise, no ACP control,
+    \\ and a jooksupoiss worker is always gated.
     \\ FLAG + FILE ONLY — no KABLI_* env route.
     \\
     \\All 66 [tuning] keys are flags too — see the Tuning keys section below.
@@ -733,6 +751,12 @@ pub const HELP_EXEC =
     \\ --allow-unmatched
     \\ with --yolo: also run commands that match no policy rule
     \\
+    \\ --shell-open
+    \\ shell gate mode `open`: lift unmatched commands, redirect-to-file and $() (explicit deny rules, the key check, file tools and MCP stay gated); config key `shell`, startup only
+    \\
+    \\ --shell-gated
+    \\ shell gate mode `gated` (the default): every shell command must match a policy rule
+    \\
     \\ --cwd <CWD>
     \\ [default:.]
     \\
@@ -812,6 +836,10 @@ pub const XHELP_EXEC =
     \\ run without approval prompts; rule-less commands are still denied unless --allow-unmatched is also given
     \\ --allow-unmatched
     \\ with --yolo: also run commands that match no policy rule
+    \\ --shell-open
+    \\ shell gate mode `open`: lift unmatched commands, redirect-to-file and $() (explicit deny rules, the key check, file tools and MCP stay gated); config key `shell`, startup only
+    \\ --shell-gated
+    \\ shell gate mode `gated` (the default): every shell command must match a policy rule
     \\ --mcp <MCP>
     \\ enable a server ALREADY declared under `[mcp.<name>]` in the config, repeatable. This flag only switches one on; it never defines a server. Nothing is enabled without naming it here: no autodiscovery, and a project-local `.mcp.json` is never read. Omit and not one of that server's tools is in the registry; with it, every tool it advertises is, by its own name and schema
     \\ --cwd <CWD>
@@ -863,7 +891,11 @@ pub const XHELP_REPL =
     \\ --config <CONFIG>
     \\ path to config.toml (default ~/.kabli/config.toml)
     \\ --yolo
-    \\          
+    \\ auto-allow shell prompts (editor still sees them)
+    \\ --shell-open
+    \\ shell gate mode `open` (startup only; no ACP method can raise it): lift unmatched commands, redirect-to-file and $(); explicit deny rules, the key check, file tools and MCP stay gated; an ask rule still asks through the editor's permission UI
+    \\ --shell-gated
+    \\ shell gate mode `gated` (the default): every shell command must match a policy rule
     \\ --cwd <CWD>
     \\ [default:.]
     \\ --tools <TOOLS>
@@ -977,7 +1009,11 @@ pub const XHELP_ACP =
     \\ --config <CONFIG>
     \\ path to config.toml (default ~/.kabli/config.toml)
     \\ --yolo
-    \\          
+    \\ auto-allow shell prompts (editor still sees them)
+    \\ --shell-open
+    \\ shell gate mode `open` (startup only; no ACP method can raise it): lift unmatched commands, redirect-to-file and $(); explicit deny rules, the key check, file tools and MCP stay gated; an ask rule still asks through the editor's permission UI
+    \\ --shell-gated
+    \\ shell gate mode `gated` (the default): every shell command must match a policy rule
     \\ --cwd <CWD>
     \\ [default:.]
     \\ --tools <TOOLS>
@@ -1341,6 +1377,7 @@ pub fn findSimilarFlag(input: []const u8) ?Flag {
 /// Which sub-only flags are legal under a subcommand (declaration placement).
 pub fn subFlagOk(sub: []const u8, name: []const u8) bool {
     if (std.mem.eql(u8, name, "yolo")) return !std.mem.eql(u8, sub, "sessions");
+    if (std.mem.eql(u8, name, "shell-open") or std.mem.eql(u8, name, "shell-gated")) return !std.mem.eql(u8, sub, "sessions") and !std.mem.eql(u8, sub, "help");
     if (std.mem.eql(u8, name, "cwd")) return !std.mem.eql(u8, sub, "sessions") and !std.mem.eql(u8, sub, "help");
     if (std.mem.eql(u8, name, "allow-unmatched")) return std.mem.eql(u8, sub, "exec");
     if (std.mem.eql(u8, name, "prompt-file") or std.mem.eql(u8, name, "report-out") or std.mem.eql(u8, name, "checks-out")) return std.mem.eql(u8, sub, "exec");
@@ -1351,7 +1388,7 @@ pub fn subFlagOk(sub: []const u8, name: []const u8) bool {
 
 /// whether a flag consumes a value (bool flags don't; everything else does)
 pub fn flagTakesValue(name: []const u8) bool {
-    const BOOLS = [_][]const u8{ "print-config", "stacktrace", "dump-wire", "yolo", "no-session-header", "session-header", "allow-unmatched", "acp-allow-escalation", "version", "help", "h" };
+    const BOOLS = [_][]const u8{ "print-config", "stacktrace", "dump-wire", "yolo", "shell-open", "shell-gated", "no-session-header", "session-header", "allow-unmatched", "acp-allow-escalation", "version", "help", "h" };
     for (BOOLS) |b| if (std.mem.eql(u8, b, name)) return false;
     return true;
 }
@@ -1381,7 +1418,7 @@ pub fn fragment(a: std.mem.Allocator, name: []const u8) ![]const u8 {
                 try a.print("--{s} <{s}>", .{ name, f.meta });
         }
     }
-    const meta: ?[]const u8 = if (std.mem.eql(u8, name, "yolo") or std.mem.eql(u8, name, "allow-unmatched") or std.mem.eql(u8, name, "acp-allow-escalation"))
+    const meta: ?[]const u8 = if (std.mem.eql(u8, name, "yolo") or std.mem.eql(u8, name, "shell-open") or std.mem.eql(u8, name, "shell-gated") or std.mem.eql(u8, name, "allow-unmatched") or std.mem.eql(u8, name, "acp-allow-escalation"))
         "NONE"
     else if (std.mem.eql(u8, name, "cwd"))
         "CWD"
@@ -1429,7 +1466,7 @@ pub fn findSimilarInContext(a: std.mem.Allocator, tok: []const u8, sub: ?[]const
         }
     }
     if (sub) |sb| {
-        for ([_][]const u8{ "yolo", "cwd", "allow-unmatched", "prompt-file", "report-out", "checks-out", "resume", "acp-allow-escalation" }) |extra| {
+        for ([_][]const u8{ "yolo", "shell-open", "shell-gated", "cwd", "allow-unmatched", "prompt-file", "report-out", "checks-out", "resume", "acp-allow-escalation" }) |extra| {
             if (!subFlagOk(sb, extra)) continue;
             const score = jaroWinkler(nm, extra);
             if (score > best_score) {
@@ -1524,20 +1561,21 @@ pub fn basicUsageIn(a: std.mem.Allocator, sub: ?[]const u8) ![]const u8 {
 /// the repeatable tool/skill/mcp/check-file and the short-circuiting
 /// version/--help). Bool arms carry no <META>.
 pub const DUP_TRACKED = [_][]const u8{
-    "config",               "tools",                "how-to",
-    "instructions",         "report-schema",        "session-dir",
-    "model",                "base-url",             "api-key-env",
-    "api-key-file",         "temperature",          "context-window",
-    "max-continuations",    "max-steps",            "print-config",
-    "yolo",                 "no-session-header",    "session-header",
-    "allow-unmatched",      "prompt-file",          "report-out",
-    "checks-out",           "resume",               "cwd",
-    "acp-allow-escalation", "compact-pct",          "compact-headroom",
-    "compact-floor",        "compact-keep-pct",     "compact-replay-max-bytes",
-    "compact-soft-pct",     "compact-min-fold-pct", "compact-summary-budget-pct",
-    "retry-max-wait-s",     "chat-retry-budget-s",  "text-repeat-limit",
-    "stream-words-n",       "stream-span-a",        "stream-span-b",
-    "stream-capacity",      "stream-sep-run",       "stream-reply-strictness-pct",
+    "config",               "tools",                       "how-to",
+    "instructions",         "report-schema",               "session-dir",
+    "model",                "base-url",                    "api-key-env",
+    "api-key-file",         "temperature",                 "context-window",
+    "max-continuations",    "max-steps",                   "print-config",
+    "yolo",                 "shell-open",                  "shell-gated",
+    "no-session-header",    "session-header",              "allow-unmatched",
+    "prompt-file",          "report-out",                  "checks-out",
+    "resume",               "cwd",                         "acp-allow-escalation",
+    "compact-pct",          "compact-headroom",            "compact-floor",
+    "compact-keep-pct",     "compact-replay-max-bytes",    "compact-soft-pct",
+    "compact-min-fold-pct", "compact-summary-budget-pct",  "retry-max-wait-s",
+    "chat-retry-budget-s",  "text-repeat-limit",           "stream-words-n",
+    "stream-span-a",        "stream-span-b",               "stream-capacity",
+    "stream-sep-run",       "stream-reply-strictness-pct",
 };
 
 pub fn dupTracked(name: []const u8) bool {
@@ -1554,6 +1592,7 @@ fn upperName(a: std.mem.Allocator, name: []const u8) ![]const u8 {
 /// "error: the argument '--model <MODEL>' cannot be used multiple times"
 pub fn dupArgError(a: std.mem.Allocator, name: []const u8, sub: ?[]const u8) ![]const u8 {
     const desc = if (std.mem.eql(u8, name, "print-config") or std.mem.eql(u8, name, "yolo") or
+        std.mem.eql(u8, name, "shell-open") or std.mem.eql(u8, name, "shell-gated") or
         std.mem.eql(u8, name, "no-session-header") or std.mem.eql(u8, name, "session-header") or
         std.mem.eql(u8, name, "allow-unmatched"))
         try a.print("--{s}", .{name})

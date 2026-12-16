@@ -975,6 +975,21 @@ pub const Session = struct {
         instructions: ?[]const u8,
         mcp: bool,
     ) (Allocator.Error || std.Io.Writer.Error)!Session {
+        return withInstructionsMode(a, cwd, tool_names, skills, instructions, mcp, false);
+    }
+
+    /// withInstructionsMode — as `withInstructions`, with the shell gate
+    /// mode: in open mode the system prompt omits the "shell equivalents are
+    /// denied" line (they are not denied).
+    pub fn withInstructionsMode(
+        a: Allocator,
+        cwd: []const u8,
+        tool_names: []const []const u8,
+        skills: []const skills_mod.SkillMeta,
+        instructions: ?[]const u8,
+        mcp: bool,
+        shell_open: bool,
+    ) (Allocator.Error || std.Io.Writer.Error)!Session {
         var names: std.ArrayList([]const u8) = .empty;
         defer names.deinit(a);
         for (skills) |s| try names.append(a, s.name);
@@ -985,7 +1000,7 @@ pub const Session = struct {
             .windows => "windows",
             else => "unknown",
         };
-        var sys = try system_prompt.systemPrompt(a, os_name, tool_names, names.items, mcp);
+        var sys = try system_prompt.systemPromptMode(a, os_name, tool_names, names.items, mcp, shell_open);
         if (instructions) |i| {
             const block = try instructionsBlock(a, i);
             defer a.free(block);

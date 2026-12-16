@@ -382,6 +382,26 @@ pub const Rollout = struct {
         try self.writeSortedRowIn(io, sa, .{ .object = row });
     }
 
+    /// noteShellMode — the event row recorded in open mode's session: the
+    /// operator-facing alert, in the log, so a post-mortem and a dashboard
+    /// can see the run started with the shell gate open.
+    pub fn noteShellMode(self: *Rollout, io: std.Io, warning: []const u8) void {
+        self.writeShellMode(io, warning) catch {
+            std.debug.print("rollout write failed\n", .{});
+        };
+    }
+
+    fn writeShellMode(self: *Rollout, io: std.Io, warning: []const u8) !void {
+        var scratch = std.heap.ArenaAllocator.init(scratch_backing);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var row = try std.json.ObjectMap.init(sa, &.{}, &.{});
+        try row.put(sa, "type", .{ .string = "event" });
+        try row.put(sa, "kind", .{ .string = "shell_open" });
+        try row.put(sa, "warning", .{ .string = warning });
+        try self.writeSortedRowIn(io, sa, .{ .object = row });
+    }
+
     fn writeSimpleEvent(self: *Rollout, io: std.Io, kind: []const u8, summary_len: usize) !void {
         var scratch = std.heap.ArenaAllocator.init(scratch_backing);
         defer scratch.deinit();

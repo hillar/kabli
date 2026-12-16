@@ -1025,6 +1025,9 @@ pub const Srv = struct {
     can_elicit: bool = false,
     can_bool: bool = false,
     yolo_default: bool,
+    /// the open-mode warning text, recorded in every session log (set by
+    /// runAcp from the key/hardening state at startup)
+    shell_open_warning: []const u8 = "",
     /// the operator opt-in that lets a client raise authority (yolo, cost)
     /// after startup. Off by default: the startup configuration is the
     /// ceiling, and a client may only narrow it.
@@ -1923,8 +1926,11 @@ fn startRollout(self: *Srv, cwd: []const u8) !rollout.Rollout {
     try mm.put(a, "model", .{ .string = self.model });
     try mm.put(a, "base_url", .{ .string = self.base_url });
     try mm.put(a, "mode", .{ .string = "acp" });
+    try mm.put(a, "shell", .{ .string = self.cfg.shell.asStr() });
     try mm.put(a, "cwd", .{ .string = cwd });
-    return rollout.Rollout.start(a, self.io, ld, .{ .object = mm });
+    var r = try rollout.Rollout.start(a, self.io, ld, .{ .object = mm });
+    if (self.cfg.shell == .open) r.noteShellMode(self.io, self.shell_open_warning);
+    return r;
 }
 
 fn newPack(self: *Srv, ro: rollout.Rollout, cwd: []const u8) !*Pack {
@@ -1933,6 +1939,9 @@ fn newPack(self: *Srv, ro: rollout.Rollout, cwd: []const u8) !*Pack {
     const pol = try a.create(policy.Policy);
     const pcfg = try localPolicyCfg(a, self.cfg.policy);
     pol.* = try policy.Policy.init(a, pcfg, self.yolo_default);
+    // The shell gate mode is the startup value carried on Srv.cfg; there is
+    // no ACP method for it, so a client can never raise it.
+    pol.setShellOpen(self.cfg.shell == .open);
     _ = pol.withSessionDir(try config.sessionDirOf(a, self.cfg, cwd, config.processEnv, null));
     _ = pol.withRootCanon(cwd);
     if (try config.keyFilePath(a, self.cfg, cwd)) |kp| {
@@ -2666,4 +2675,60 @@ test "availableCommands: full snapshot, camelCase, one entry per skill, no slash
     const empty = availableCommands(al, &.{});
     try std.testing.expectEqualStrings("available_commands_update", empty.object.get("sessionUpdate").?.string);
     try std.testing.expectEqual(@as(usize, 0), empty.object.get("availableCommands").?.array.items.len);
+}
+
+test "shell mode: newPack builds the policy from Srv.cfg.shell and nothing can raise it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = try a.dupe(u8, cbuf[0..try tmp.dir.realPath(std.testing.io, &cbuf)]);
+    var smu = Spin{};
+    var inbox = Inbox{};
+    var c = Conn.init(a);
+    var reof = std.atomic.Value(bool).init(false);
+    var cfg = config.Config{};
+    cfg.shell = .open;
+    var srv = Srv{
+        .a = a,
+        .io = std.testing.io,
+        .cfg = cfg,
+        .reg = &.{},
+        .tool_names = &.{},
+        .conn = &c,
+        .inbox = &inbox,
+        .smu = &smu,
+        .yolo_default = false,
+        .base_cwd = cwd,
+        .base_url = "http://h:1/v1",
+        .model = "m",
+        .mcp_servers = &.{},
+        .mcp_tool_names = &.{},
+        .has_mcp = false,
+        .skills = &.{},
+        .instructions = null,
+        .report_schema = null,
+        .parent_env = undefined,
+        .reader_eof = &reof,
+    };
+    defer srv.replay.deinit(a);
+    var ro = try startRollout(&srv, cwd);
+    defer ro.deinit(std.testing.io);
+    const pack = try newPack(&srv, ro, cwd);
+    // open came from the startup config
+    try testing.expect(pack.pol.shell_open);
+
+    // repl-class (acp): open lifts unmatched (no rule applies)
+    try testing.expect(pack.pol.decide("ls -la") == .allow);
+    // gated startup: the same call is also ask, but a substitution is an ask
+    // too in repl-class; the difference shows in exec only, and the ACP
+    // policy is never exec-class. The binding check is the field wiring.
+    srv.cfg.shell = .gated;
+    var ro2 = try startRollout(&srv, cwd);
+    defer ro2.deinit(std.testing.io);
+    const pack2 = try newPack(&srv, ro2, cwd);
+    try testing.expect(!pack2.pol.shell_open);
 }

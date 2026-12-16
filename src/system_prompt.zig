@@ -41,6 +41,20 @@ pub fn systemPrompt(
     skills: []const []const u8,
     mcp: bool,
 ) (std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
+    return systemPromptMode(a, os, tools, skills, mcp, false);
+}
+
+/// systemPromptMode — as `systemPrompt`, with the shell gate mode: in open
+/// mode the shell is not policy-gated, so the "shell equivalents are denied"
+/// guidance is false and is omitted.
+pub fn systemPromptMode(
+    a: std.mem.Allocator,
+    os: []const u8,
+    tools: []const []const u8,
+    skills: []const []const u8,
+    mcp: bool,
+    shell_open: bool,
+) (std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
     const can_write = on(tools, "shell") or on(tools, "write_file") or on(tools, "apply_patch");
     // `report` is kabli's own result channel, not a tool with unseen powers
     var can_fetch = on(tools, "shell");
@@ -85,7 +99,7 @@ pub fn systemPrompt(
     // The shell equivalents of the file tools are denied by policy (they
     // bypass path policy). Say it once here so the model reaches for the
     // tool first; the deny text repeats it at the moment of the mistake.
-    if (on(tools, "shell") and (on(tools, "grep") or on(tools, "read_file") or on(tools, "write_file"))) {
+    if (!shell_open and on(tools, "shell") and (on(tools, "grep") or on(tools, "read_file") or on(tools, "write_file"))) {
         try w.writeAll("- Prefer the tools over their shell equivalents: `grep` tool not shell grep, `read_file` not cat, `write_file` not tee. The tools enforce path policy; the shell equivalents are denied.\n");
     }
     // MCP tools reach servers whose powers kabli cannot see, so the prompt
@@ -304,4 +318,17 @@ test "the_report_tool_adds_one_sentence_and_no_research_block" {
     const w = try systemPrompt(testing.allocator, "linux", &without, &.{}, false);
     defer testing.allocator.free(w);
     try testing.expect(std.mem.indexOf(u8, w, "End the task by calling report") == null);
+}
+
+test "open shell mode omits the shell-equivalents-denied line; gated keeps it" {
+    const all: []const []const u8 = &builtins;
+    const gated = try systemPromptMode(testing.allocator, "linux", all, &.{}, false, false);
+    defer testing.allocator.free(gated);
+    try testing.expect(std.mem.indexOf(u8, gated, "the shell equivalents are denied") != null);
+    const open = try systemPromptMode(testing.allocator, "linux", all, &.{}, false, true);
+    defer testing.allocator.free(open);
+    try testing.expect(std.mem.indexOf(u8, open, "the shell equivalents are denied") == null);
+    try testing.expect(std.mem.indexOf(u8, open, "Prefer the tools over their shell equivalents") == null);
+    // still under the default prompt budget with every builtin tool
+    try testing.expect(open.len < 65_536);
 }

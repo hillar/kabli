@@ -255,6 +255,13 @@ pub fn yoloFrom(flag: bool, cfg: config.Config) bool {
     return flag or cfg.yolo;
 }
 
+/// shellOpenFrom — the effective shell gate mode: the config's `shell` key
+/// with the per-run flags already merged into cfg.shell by the flag layer
+/// (`--shell-open` / `--shell-gated` replace it).
+pub fn shellOpenFrom(cfg: config.Config) bool {
+    return cfg.shell == .open;
+}
+
 /// The process-wide dumpable-hardening outcome, set once after the key is
 /// read (`tools_shell.hardenProcess`). Null until then; a later warning asks
 /// whether the /proc/<ppid>/environ route to the key is closed.
@@ -267,6 +274,28 @@ pub fn hardenOnce() tools_shell.Dumpable {
     const d = tools_shell.hardenProcess();
     g_dumpable = d;
     return d;
+}
+
+/// shellOpenWarning — the one loud line printed when the shell gate is open.
+/// `with_key_caveat` adds the key-reachability sentence: the key the agent
+/// needs to call the model is reachable from a same-user shell unless the
+/// process was hardened (Linux PR_SET_DUMPABLE=0 after the key read); even
+/// then the api_key_file path and a best-effort shell key guard remain the
+/// operator's boundary, and a gateway is the real fix. The `\n` is part of
+/// the returned line.
+pub fn shellOpenWarning(with_key_caveat: bool) []const u8 {
+    const base = "warning: shell gate OPEN (shell = \"open\") — shell commands and text tools run without policy: unmatched commands, redirects and $() are allowed; explicit deny rules, the api-key-file check, the file-tool gate, MCP and jooksupoiss stay gated.\n";
+    if (!with_key_caveat) return base;
+    return base ++ "warning: the shell runs as this user: the key is reachable (api_key_file path, best-effort shell guard); PR_SET_DUMPABLE is not active here, so /proc/<ppid>/environ is readable too. The container/gateway is the real boundary.\n";
+}
+
+/// Whether the open-mode warning needs the key-reachability sentence: only
+/// when a key is present AND the dumpable hardening did not succeed (Linux
+/// call failed, or a non-Linux platform where it does not exist).
+pub fn openNeedsKeyCaveat(has_key: bool) bool {
+    if (!has_key) return false;
+    const d = g_dumpable orelse return true;
+    return d != .ok;
 }
 
 /// checks are exec-only; other modes warn that they are ignored here
@@ -555,6 +584,8 @@ pub const Cli = struct {
     checks_out: ?[]const u8 = null,
     report_out: ?[]const u8 = null,
     yolo: bool = false,
+    /// shell gate mode from the flags (null = not set on the command line)
+    shell: ?config.ShellMode = null,
     allow_unmatched: bool = false,
     acp_allow_escalation: bool = false,
     cwd: []const u8 = ".",
@@ -658,7 +689,7 @@ fn setTunedText(cli: *Cli, key: []const u8, v: []const u8) void {
     if (std.mem.eql(u8, key, "shell_bin")) cli.shell_bin = v else if (std.mem.eql(u8, key, "session_header_name")) cli.session_header_name = v;
 }
 
-const USAGE = "usage: kabli [--config F] [--tools L] [--tool F]... [--skill F]... [--mcp N]... [--print-config] [--how-to PROBE] [--stacktrace] [--dump-wire] [--instructions F] [--report-schema F] [--check-file F]... [--session-dir D] [--model M] [--base-url U] [--api-key-env N] [--api-key-file F] [--temperature T] [--context-window N] [--max-tokens N] [--max-continuations N] [--max-steps N] [tuning flags] <exec|repl|sessions|acp|help>...";
+const USAGE = "usage: kabli [--config F] [--tools L] [--tool F]... [--skill F]... [--mcp N]... [--print-config] [--how-to PROBE] [--stacktrace] [--dump-wire] [--instructions F] [--report-schema F] [--check-file F]... [--session-dir D] [--model M] [--base-url U] [--api-key-env N] [--api-key-file F] [--temperature T] [--context-window N] [--max-tokens N] [--max-continuations N] [--max-steps N] [--shell-open|--shell-gated] [tuning flags] <exec|repl|sessions|acp|help>...";
 
 fn parseU64(s: []const u8) ?u64 {
     const t = std.mem.trim(u8, s, " \t");
@@ -765,7 +796,7 @@ pub fn parseArgs(a: Allocator, argv: []const []const u8) Allocator.Error!Parse {
         }
         // sub-only flags must follow their subcommand (declaration placement)
         {
-            const sub_only = [_][]const u8{ "yolo", "cwd", "allow-unmatched", "prompt-file", "report-out", "checks-out", "resume", "acp-allow-escalation" };
+            const sub_only = [_][]const u8{ "yolo", "shell-open", "shell-gated", "cwd", "allow-unmatched", "prompt-file", "report-out", "checks-out", "resume", "acp-allow-escalation" };
             for (sub_only) |so| {
                 if (std.mem.eql(u8, name, so)) {
                     if (!sub_seen or !help_text.subFlagOk(sub_name orelse "", name)) {
@@ -926,6 +957,10 @@ pub fn parseArgs(a: Allocator, argv: []const []const u8) Allocator.Error!Parse {
             cli.max_steps = parseU64(ival.?) orelse return .{ .err = try a.print("invalid value '{s}' for '--max-steps'", .{ival.?}) };
         } else if (std.mem.eql(u8, name, "yolo")) {
             cli.yolo = true;
+        } else if (std.mem.eql(u8, name, "shell-open")) {
+            cli.shell = .open;
+        } else if (std.mem.eql(u8, name, "shell-gated")) {
+            cli.shell = .gated;
         } else if (std.mem.eql(u8, name, "acp-allow-escalation")) {
             cli.acp_allow_escalation = true;
         } else if (std.mem.eql(u8, name, "allow-unmatched")) {
@@ -1025,7 +1060,7 @@ pub fn parseArgs(a: Allocator, argv: []const []const u8) Allocator.Error!Parse {
             for (help_text.FLAGS) |f| {
                 if (std.mem.eql(u8, f.name, name)) known_flag = true;
             }
-            const SUB_ONLY = [_][]const u8{ "yolo", "cwd", "allow-unmatched", "prompt-file", "report-out", "checks-out", "resume" };
+            const SUB_ONLY = [_][]const u8{ "yolo", "shell-open", "shell-gated", "cwd", "allow-unmatched", "prompt-file", "report-out", "checks-out", "resume" };
             for (SUB_ONLY) |so| {
                 if (std.mem.eql(u8, so, name) and sub_seen and sub_name != null and help_text.subFlagOk(sub_name.?, name)) known_flag = true;
             }
@@ -1036,7 +1071,7 @@ pub fn parseArgs(a: Allocator, argv: []const []const u8) Allocator.Error!Parse {
         for (help_text.FLAGS) |f0| {
             if (std.mem.eql(u8, f0.name, name)) occ_known = true;
         }
-        const SUB_ONLY3 = [_][]const u8{ "yolo", "cwd", "allow-unmatched", "prompt-file", "report-out", "checks-out", "resume" };
+        const SUB_ONLY3 = [_][]const u8{ "yolo", "shell-open", "shell-gated", "cwd", "allow-unmatched", "prompt-file", "report-out", "checks-out", "resume" };
         for (SUB_ONLY3) |so3| {
             if (std.mem.eql(u8, so3, name)) occ_known = true;
         }
@@ -1176,6 +1211,10 @@ pub fn applyFlagOverrides(a: Allocator, cfg: *config.Config, cli: Cli) Allocator
         }
         cfg.tools = try list.toOwnedSlice(a);
         try cfg.sources.setFlag(a, "tools");
+    }
+    if (cli.shell) |sh| {
+        cfg.shell = sh;
+        try cfg.sources.setFlag(a, "shell");
     }
     // yolo is per-subcommand: merged via yolo_from at the mode, not here.
     try applyTuningFlags(a, cfg, cli);
@@ -1475,6 +1514,15 @@ pub const ENV_HELP: []const u8 = (
     \\ them in the config file instead.
     \\ --yolo skip approval prompts. Config key yolo; either
     \\ surface can turn it on, neither can turn it off.
+    \\ --shell-open / --shell-gated the shell gate mode. Config key shell
+    \\ (`gated`, the default, or `open`). `open` lifts
+    \\ unmatched commands, redirect-to-file and command
+    \\ substitution; explicit deny rules, the api-key-file
+    \\ check, the file-tool gate and MCP still bind. An
+    \\ ask rule still asks where a human is attached
+    \\ (repl, acp); exec turns it into allow, like yolo.
+    \\ Set at startup only: no runtime raise, no ACP control,
+    \\ and a jooksupoiss worker is always gated.
     \\ FLAG + FILE ONLY — no KABLI_* env route.
     \\
     \\All 66 [tuning] keys are flags too — see the Tuning keys section below.
@@ -2725,6 +2773,7 @@ fn run(
         const dir = try config.sessionDirOf(a, cfg, cwd0, config.processEnv, null);
         var pol = try policy.Policy.init(a, pcfg, false);
         _ = pol.forExec(false);
+        pol.setShellOpen(shellOpenFrom(cfg));
         _ = pol.withSessionDir(dir);
         _ = pol.withRootCanon(cwd0);
         if (try config.keyFilePath(a, cfg, cwd0)) |kp| {
@@ -2945,7 +2994,7 @@ fn runExec(
     };
     const has_mcp = reg.has_mcp;
 
-    var sess = try agent.Session.withInstructions(a, cwd, reg.tool_names, skill_list, instructions, has_mcp);
+    var sess = try agent.Session.withInstructionsMode(a, cwd, reg.tool_names, skill_list, instructions, has_mcp, shellOpenFrom(cfg));
     defer sess.deinit(a);
 
     // a first request that cannot fit is a startup error; a prompt above the
@@ -2999,6 +3048,7 @@ fn runExec(
     try meta_map.put(a, "model", .{ .string = ep.model });
     try meta_map.put(a, "base_url", .{ .string = ep.base });
     try meta_map.put(a, "mode", .{ .string = "exec" });
+    try meta_map.put(a, "shell", .{ .string = cfg.shell.asStr() });
     try meta_map.put(a, "cwd", .{ .string = cwd });
     var roll = rollout.Rollout.start(a, io, log_dir, .{ .object = meta_map }) catch |e| {
         eprint("Error: cannot start the session log: {s}\n", .{@errorName(e)});
@@ -3012,6 +3062,7 @@ fn runExec(
     const pcfg = try policyCfgFromDecls(a, cfg.policy);
     const pol = try a.create(policy.Policy);
     pol.* = try policy.Policy.init(a, pcfg, yolo);
+    pol.setShellOpen(shellOpenFrom(cfg));
     _ = pol.forExec(cli.allow_unmatched);
     _ = pol.withSessionDir(sdir);
     _ = pol.withRootCanon(cwd);
@@ -3128,6 +3179,11 @@ fn runExec(
             pcfg.tool_rules.len,
         },
     );
+    if (shellOpenFrom(cfg)) {
+        const w = shellOpenWarning(openNeedsKeyCaveat(exec_key.len > 0));
+        eprint("{s}", .{w});
+        roll.noteShellMode(io, w);
+    }
 
     installSignalHandlers();
     const stop = agent.runTurn(a, eng, &sess, reg.items, prompt) catch |e| {
@@ -3329,6 +3385,7 @@ fn handleSlash(
         } else {
             outLn2(io, "last call: (no usage reported yet)\n");
         }
+        outLn2(io, try a.print("shell gate: {s}\n", .{if (pol.shell_open) "open (deny rules, key check and file-tool gate still bind)" else "gated"}));
         if (eng.totals.*.calls > 0) {
             const sav = if (eng.totals.tool_raw_bytes > 0)
                 try a.print(" · {d} raw-cut → {d} shown bytes", .{ eng.totals.*.tool_raw_bytes, eng.totals.*.tool_shown_bytes })
@@ -3417,6 +3474,7 @@ fn runAcp(
     };
     if (config.api_key_file_warn(a, &key_cfg, io)) |w| eprint("{s}\n", .{w});
     _ = hardenOnce();
+    if (shellOpenFrom(cfg)) eprint("{s}", .{shellOpenWarning(openNeedsKeyCaveat(key_cfg.api_key_resolved != null))});
     const skills_res = skills.loadSkills(a, cfg.skill_paths) catch |e| {
         eprint("Error: --skill: {s}\n", .{@errorName(e)});
         return 1;
@@ -3452,6 +3510,7 @@ fn runAcp(
         .inbox = inbox,
         .smu = smu,
         .yolo_default = yolo,
+        .shell_open_warning = if (shellOpenFrom(cfg)) shellOpenWarning(openNeedsKeyCaveat(key_cfg.api_key_resolved != null)) else "",
         .allow_escalation = cli.acp_allow_escalation,
         .base_cwd = cwd,
         .base_url = ep.base,
@@ -3510,6 +3569,7 @@ fn runRepl(
     };
     if (config.cleartextKeyWarning(ep.base, exec_key)) |w| outErr2(io, try a.print("{s}\n", .{w}));
     _ = hardenOnce();
+    if (shellOpenFrom(cfg)) outErr2(io, shellOpenWarning(openNeedsKeyCaveat(cfg.api_key_resolved != null)));
 
     const http = try a.create(client.HttpClientPost);
     http.* = client.HttpClientPost.init(a, io, exec_key, cfg.tuning);
@@ -3563,7 +3623,7 @@ fn runRepl(
         }
         if (rollout.restoreCwd(messages.items)) |c| cwd = c;
     } else {
-        const pre = try agent.Session.withInstructions(a, cwd, reg.tool_names, skill_list, instructions, reg.has_mcp);
+        const pre = try agent.Session.withInstructionsMode(a, cwd, reg.tool_names, skill_list, instructions, reg.has_mcp, shellOpenFrom(cfg));
         for (pre.messages.items) |m| try messages.append(a, m);
     }
 
@@ -3595,6 +3655,7 @@ fn runRepl(
     try meta_map.put(a, "model", .{ .string = ep.model });
     try meta_map.put(a, "base_url", .{ .string = ep.base });
     try meta_map.put(a, "mode", .{ .string = "repl" });
+    try meta_map.put(a, "shell", .{ .string = cfg.shell.asStr() });
     try meta_map.put(a, "resumed_from", if (resumed_from) |rf| .{ .string = rf } else .null);
     try meta_map.put(a, "cwd", .{ .string = cwd });
     var roll = rollout.Rollout.start(a, io, log_dir, .{ .object = meta_map }) catch |e| {
@@ -3603,6 +3664,7 @@ fn runRepl(
     };
     // the repl log's fd dies with the session
     defer roll.deinit(io);
+    if (shellOpenFrom(cfg)) roll.noteShellMode(io, shellOpenWarning(openNeedsKeyCaveat(cfg.api_key_resolved != null)));
     // the replayed rows go to the NEW file through the mask — the
     // committed form is the masked form, so a later resume never needs to
     // un-mask anything. Live turns re-install their own mask per turn.
@@ -3627,6 +3689,7 @@ fn runRepl(
     const pcfg = try policyCfgFromDecls(a, cfg.policy);
     const pol = try a.create(policy.Policy);
     pol.* = try policy.Policy.init(a, pcfg, yoloFrom(cli.yolo, cfg));
+    pol.setShellOpen(shellOpenFrom(cfg));
     _ = pol.withSessionDir(sdir);
     _ = pol.withRootCanon(cwd);
     if (try config.keyFilePath(a, cfg, cwd)) |kp| {
@@ -4156,4 +4219,35 @@ test "fmtRate: no time is empty, thinking adds the answer rate" {
     const split = fmtRate(120_000, 800, 600);
     defer std.heap.page_allocator.free(split);
     try std.testing.expectEqualStrings(" · 120s wall · 400 out/min · 100 ans/min", split);
+}
+
+test "shell mode flags: parse, placement, overrides and warning" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = (try parseArgs(a, &.{ "kabli", "exec", "--shell-open", "x" })).ok;
+    try testing.expectEqual(@as(?config.ShellMode, .open), o.shell);
+    const g = (try parseArgs(a, &.{ "kabli", "exec", "--shell-gated", "x" })).ok;
+    try testing.expectEqual(@as(?config.ShellMode, .gated), g.shell);
+    // rejected on sessions/help like yolo
+    const rej1 = try parseArgs(a, &.{ "kabli", "sessions", "--shell-open" });
+    try testing.expect(rej1 == .err);
+    const rej2 = try parseArgs(a, &.{ "kabli", "help", "--shell-open" });
+    try testing.expect(rej2 == .err);
+    // flag layer replaces the file value and records provenance
+    var cfg = config.Config{ .shell = .open };
+    try applyFlagOverrides(a, &cfg, g);
+    try testing.expectEqual(config.ShellMode.gated, cfg.shell);
+    try testing.expectEqual(config.Source.flag, cfg.sources.lookup("shell").?);
+    try testing.expect(!shellOpenFrom(cfg));
+    cfg.shell = .open;
+    try testing.expect(shellOpenFrom(cfg));
+    // warning: one line; the key sentence only when asked
+    const plain = shellOpenWarning(false);
+    try testing.expect(std.mem.indexOf(u8, plain, "shell gate OPEN") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "key is reachable") == null);
+    const with_key = shellOpenWarning(true);
+    try testing.expect(std.mem.indexOf(u8, with_key, "PR_SET_DUMPABLE") != null);
+    try testing.expect(std.mem.indexOf(u8, with_key, "/proc/<ppid>/environ") != null);
+    try testing.expect(openNeedsKeyCaveat(false) == false);
 }

@@ -175,13 +175,17 @@ pub fn freeToolDeny(self: *const Policy, r: ?ToolDeny) void {
     }
 }
 
-/// Per-segment verdict inside decide: `.ask` means a rule matched with
-/// ask/redirect semantics, `.unmatched` means no rule matched at all (falls
-/// through to the exec/yolo context default). The variants carry the deny
-/// reason so decide_verdict can report which segment actually stopped it.
+/// Per-segment verdict inside decide: `.ask_rule` means an operator ask rule
+/// matched (a human must approve in repl/acp; exec+yolo allows it unattended),
+/// `.ask_redirect` means a matched allow carries a file redirect outside exec
+/// (a question that open mode lifts; exec denies it unless open), `.unmatched`
+/// means no rule matched at all (falls through to the exec/yolo context
+/// default). The variants carry the deny reason so decide_verdict can report
+/// which segment actually stopped it.
 const SegVerdict = union(enum) {
     allow,
-    ask,
+    ask_rule,
+    ask_redirect,
     deny: CmdDeny,
     unmatched: struct { seg: []const u8, subst: bool },
 };
@@ -197,6 +201,11 @@ pub const Policy = struct {
     /// opt-in (only effective combined with yolo AND exec) to let
     /// rule-less commands through in exec mode
     exec_allow_unmatched: bool = false,
+    /// shell gate mode: true = open (unmatched, redirect-to-file and command
+    /// substitution are allowed; explicit deny rules, the key-file check, the
+    /// file-tool gate and MCP stay binding). Set once at startup; never
+    /// raised at runtime and never consulted by decideVerdictData (MCP).
+    shell_open: bool = false,
     /// "Allow for session" grants, in TWO key spaces that never mix.
     /// A shell grant is keyed by the exact command string the human saw and
     /// approved. A file-tool grant is keyed by a `tool\x1fpaths` pair, NOT by
@@ -342,6 +351,12 @@ pub const Policy = struct {
     pub fn setYolo(self: *Policy, yolo: bool) void {
         self.yolo = yolo;
     }
+    /// Set the shell gate mode once at startup (from cfg.shell or the
+    /// --shell-open/--shell-gated flags). There is no runtime toggle and no
+    /// ACP method for it: a client may narrow nothing, only never raise.
+    pub fn setShellOpen(self: *Policy, open: bool) void {
+        self.shell_open = open;
+    }
     /// Grant a shell command for the session. Keyed by the exact string the
     /// human approved — the shell gate checks this itself, per segment, so a
     /// grant never widens past the approved text.
@@ -450,7 +465,8 @@ pub const Policy = struct {
         };
         // mirror decideVerdict's loop shape on the injected allocator
         var saw = false;
-        var saw_ask = false;
+        var saw_rule_ask = false;
+        var saw_redirect_ask = false;
         var miss: ?Miss = null;
         defer {
             for (segs) |s| {
@@ -478,17 +494,26 @@ pub const Policy = struct {
                     const take = if (miss) |m| u.subst and !m.subst else true;
                     if (take) miss = .{ .seg = u.seg, .subst = u.subst };
                 },
-                .ask => saw_ask = true,
+                .ask_rule => saw_rule_ask = true,
+                .ask_redirect => saw_redirect_ask = true,
                 .allow => {},
             }
         }
         if (!saw or miss != null) {
-            var d = unmatched(self);
-            if (saw_ask and d == .allow and !(self.exec and self.yolo)) d = .ask;
+            var d = if (self.shell_open) Decision.allow else unmatched(self);
+            // a matched ask-rule segment is a question the operator wrote; the
+            // unmatched default (or an open shell gate) must not swallow it.
+            if (saw_rule_ask and d == .allow and !(self.exec and (self.yolo or self.shell_open))) d = .ask;
+            // a redirect-ask mixed with an unmatched segment: open mode lifts
+            // the redirect question, gated repl keeps asking.
+            if (saw_redirect_ask and !self.shell_open and d == .allow and !(self.exec and self.yolo)) d = .ask;
             const d2 = if (d == .ask and self.shellGranted(cmd)) Decision.allow else d;
             return unmatchedVerdict(self, d2, miss).decision;
         }
-        if (saw_ask) {
+        if (saw_rule_ask) {
+            return (CmdVerdict.ok(if (self.exec and (self.yolo or self.shell_open) or self.shellGranted(cmd)) Decision.allow else Decision.ask)).decision;
+        }
+        if (saw_redirect_ask and !self.shell_open) {
             return (CmdVerdict.ok(if (self.exec and self.yolo or self.shellGranted(cmd)) Decision.allow else Decision.ask)).decision;
         }
         return Decision.allow;
@@ -510,14 +535,25 @@ pub const Policy = struct {
     }
 
     fn decideVerdictImpl(self: *const Policy, cmd: []const u8, shell_checks: bool) CmdVerdict {
+        // open_shell: the open-mode lift applies only to the shell-shaped gate
+        // (`shell_checks`); the MCP data gate never runs open. It is applied
+        // at the unmatched-default point, NOT on the OOM route above it: on
+        // OOM the gate still fails closed (exec deny / repl ask).
+        const open_shell = self.shell_open and shell_checks;
         var saw = false;
         // first unmatched reason wins; a substitution-hidden segment is
         // preferred over a plain miss because it is the surprising one
         var miss: ?Miss = null;
-        var saw_ask = false;
+        var saw_rule_ask = false;
+        var saw_redirect_ask = false;
+        // an allocation failure while recording a miss (the owned-empty
+        // fallback below) keeps the gate closed: open mode never turns an
+        // OOM into an allow.
+        var miss_oom = false;
         // OOM fails closed (the operator chose this, so the gate can never
         // fail open): route the whole command as
-        // one unmatched segment — exec denies, repl asks
+        // one unmatched segment — exec denies, repl asks. The open-mode lift
+        // is NOT applied here: an allocation failure is never a policy allow.
         const segs = splitSegments(self.a, cmd) catch {
             // an owned empty seg — the old borrow handed the caller's
             // command buffer to freeCmdDeny, which frees it
@@ -559,23 +595,36 @@ pub const Policy = struct {
                         // still runs — without borrowing segs' bytes that
                         // the miss-free at the allow/ask exit would free
                         // twice
-                        .seg = self.a.dupe(u8, u.seg) catch @as([]const u8, ""),
+                        .seg = self.a.dupe(u8, u.seg) catch blk: {
+                            miss_oom = true;
+                            break :blk @as([]const u8, "");
+                        },
                         .subst = u.subst,
                     };
                 },
-                .ask => saw_ask = true,
+                .ask_rule => saw_rule_ask = true,
+                .ask_redirect => saw_redirect_ask = true,
                 .allow => {},
             }
         }
         if (!saw or miss != null) {
-            var d = unmatched(self);
+            // An open shell gate allows an unmatched (incl. substitution-
+            // hidden) line: nothing the policy objects to — deny rules and the
+            // key check already returned above. The OOM route above stays
+            // closed.
+            var d = if (open_shell and !miss_oom) Decision.allow else unmatched(self);
             // A matched ask-rule segment is a question the operator wrote.
             // This branch used to look only at the unmatched default, so under
             // yolo a line mixing an ask segment with an unmatched one
             // (`git push; foo`) came back Allow and the ask was never put —
-            // while the same ask segment alone did ask. Exec+yolo runs asks
-            // unattended by design, exactly as the pure-ask path below does.
-            if (saw_ask and d == .allow and !(self.exec and self.yolo)) d = .ask;
+            // while the same ask segment alone did ask. Exec+yolo (and
+            // exec+open, no human attached) runs asks unattended by design,
+            // exactly as the pure-ask path below does.
+            if (saw_rule_ask and d == .allow and !(self.exec and (self.yolo or self.shell_open))) d = .ask;
+            // A redirect-ask mixed with an unmatched segment: open mode lifts
+            // the redirect question (the redirect is allowed in open mode);
+            // the gated gate keeps asking.
+            if (saw_redirect_ask and !self.shell_open and d == .allow and !(self.exec and self.yolo)) d = .ask;
             // A session grant substitutes for the ask, not for a decision
             // the gate already made: this is the unmatched-default point, so
             // a granted command still earned no rule match. Denies returned
@@ -590,9 +639,17 @@ pub const Policy = struct {
             }
             return out;
         }
-        // exec+yolo runs matched-ask commands unattended; exec without yolo
-        // still routes Ask into the approval gate, which auto-denies there
-        if (saw_ask) {
+        // exec+yolo runs matched-ask commands unattended; exec+open has no
+        // human and runs an ask rule like exec+yolo; exec without either
+        // still routes Ask into the approval gate, which auto-denies there.
+        // In repl/acp an ask rule stays an ask whatever the mode.
+        if (saw_rule_ask) {
+            return CmdVerdict.ok(if (self.exec and (self.yolo or self.shell_open) or self.shellGranted(cmd))
+                Decision.allow
+            else
+                Decision.ask);
+        }
+        if (saw_redirect_ask and !self.shell_open) {
             return CmdVerdict.ok(if (self.exec and self.yolo or self.shellGranted(cmd))
                 Decision.allow
             else
@@ -722,6 +779,20 @@ fn decideSingle(self: *const Policy, s: *const Seg, shell_checks: bool) SegVerdi
     }
     if (hit_deny) |r|
         return .{ .deny = .{ .rule_deny = .{ .pattern = joinPattern(self.a, r.pattern) } } };
+    // Open shell mode (shell_checks only: the MCP data gate never sees it):
+    // explicit deny rules and the key check above/below stay binding; the
+    // redirect-to-file deny and the redirect question are lifted, a matched
+    // allow runs as-is, and an operator ask rule stays `.ask_rule` (exec
+    // turns it into allow via the yolo rule, repl/acp still ask the human).
+    // Unmatched segments return `.unmatched` and become allow in unmatched().
+    if (self.shell_open and shell_checks) {
+        if (hit_ask) return .ask_rule;
+        if (hit_allow) return switch (redirect) {
+            .file => .ask_redirect,
+            else => .allow,
+        };
+        return .{ .unmatched = .{ .seg = seg, .subst = false } };
+    }
     // round-7: the redirect deny fires BEFORE the ask return. Under
     // exec+yolo a matched ask is auto-allowed unattended (:505-509), so
     // an ask-matched segment carrying a file redirect used to write
@@ -732,10 +803,10 @@ fn decideSingle(self: *const Policy, s: *const Seg, shell_checks: bool) SegVerdi
     // shows the operator the redirect in the command text.
     if (redirect == .file and self.exec)
         return SegVerdict{ .deny = .{ .redirect_to_file = .{ .seg = seg } } };
-    if (hit_ask) return .ask;
+    if (hit_ask) return .ask_rule;
     if (hit_allow) {
         return switch (redirect) {
-            .file => .ask,
+            .file => .ask_redirect,
             else => .allow,
         };
     }
@@ -2847,8 +2918,13 @@ pub fn howToCommand(self: *const Policy, a: Allocator, cmd_in: []const u8) Alloc
         }
     } else {
         switch (v.decision) {
-            .allow => try ans.add("every segment matches a rule that allows it."),
-            .ask => try ans.add(
+            .allow => if (self.shell_open)
+                try ans.add("shell mode is open: no policy gate on this command (explicit deny rules, the key-file check, the file-tool gate and MCP still apply).")
+            else
+                try ans.add("every segment matches a rule that allows it."),
+            .ask => try ans.add(if (self.shell_open)
+                \\a rule asks about this command. shell mode is open, so an unmatched command would run — but an explicit ask rule still asks: exec denies it automatically unless --yolo is set; from the repl or acp it prompts the human.
+            else
                 \\a rule asks about this command. in exec an ask is denied automatically unless --yolo is set; from the repl it prompts.
             ),
             .deny => try ans.add("denied."),
@@ -3668,4 +3744,150 @@ test "realPath is tri-state: existing resolves, absent is enoent (not a resoluti
         .enoent => {},
         else => return error.TestUnexpectedResult,
     }
+}
+
+// Open shell mode (`shell = "open"`): the lift and its limits ----
+
+fn openCfg() PolicyCfg {
+    return .{ .rules = &.{
+        .{ .pattern = &.{"cargo"}, .decision = "allow" },
+        .{ .pattern = &.{ "git", "push" }, .decision = "ask" },
+        .{ .pattern = &.{ "rm", "-rf" }, .decision = "deny" },
+    } };
+}
+
+test "open shell mode: lifts unmatched, redirect-to-file and substitution" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try Policy.init(a, openCfg(), false);
+    p.setShellOpen(true);
+    _ = p.forExec(false); // exec context, no human
+    for ([_][]const u8{ "ls -la", "git status", "cargo test > /tmp/x", "echo $(cat x > f)", "echo `id`" }) |cmd| {
+        try testing.expectEqual(Decision.allow, p.decide(cmd));
+    }
+    // a rule-ask in exec with no human is allowed, like yolo
+    try testing.expectEqual(Decision.allow, p.decide("git push origin main"));
+    // same exec result with yolo off in the default gated mode is a deny
+    var gated = try Policy.init(a, openCfg(), false);
+    _ = gated.forExec(false);
+    try testing.expectEqual(Decision.deny, gated.decide("ls -la"));
+    try testing.expectEqual(Decision.deny, gated.decide("cargo test > /tmp/x"));
+}
+
+test "open shell mode keeps explicit deny rules, the key check and the file gate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try Policy.init(a, openCfg(), false);
+    p.setShellOpen(true);
+    _ = p.forExec(false);
+    const dv = p.decideVerdict("rm -rf /tmp/x");
+    try testing.expectEqual(Decision.deny, dv.decision);
+    try testing.expect(dv.reason != null and dv.reason.? == .rule_deny);
+    freeCmdDeny(&p, dv.reason);
+    // a deny rule still binds on a segment the gate can see, after another one
+    try testing.expectEqual(Decision.deny, p.decide("ls; rm -rf /tmp/x"));
+    // the file-tool gate is untouched by open shell mode: protected path deny,
+    // and an unmatched real file call still follows the context default (ask
+    // here, not lifted to allow by the shell gate)
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const tdir = try a.dupe(u8, tbuf[0..try tmp.dir.realPath(testing.io, &tbuf)]);
+    const fx = try std.fs.path.join(a, &.{ tdir, "x.zig" });
+    const git_head = try std.fs.path.join(a, &.{ tdir, ".git/HEAD" });
+    try testing.expectEqual(Decision.deny, p.checkToolVerdict("write_file", tdir, &.{git_head}).decision);
+    // exec-class policy, open shell: a file tool with no matching tool_rule
+    // is still denied — open is a shell gate lift, not a file-gate lift
+    try testing.expectEqual(Decision.deny, p.checkToolVerdict("read_file", tdir, &.{fx}).decision);
+    // the key-file check stays first and binding in open mode (a REAL key file
+    // so isKeyPath's stat succeeds)
+    const kf = try std.fs.path.join(a, &.{ tdir, "thekey" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = kf, .data = "k" });
+    _ = p.withKeyPath(kf);
+    const kv = p.decideVerdict(try a.print("cat {s}", .{kf}));
+    try testing.expectEqual(Decision.deny, kv.decision);
+    try testing.expect(kv.reason != null and kv.reason.? == .rule_deny);
+    freeCmdDeny(&p, kv.reason);
+}
+
+test "open shell mode: an explicit ask rule still asks in repl and acp, allows in exec" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var repl = try Policy.init(a, openCfg(), false);
+    repl.setShellOpen(true);
+    // repl: a human is attached → an operator ask rule still asks
+    try testing.expectEqual(Decision.ask, repl.decide("git push origin main"));
+    // repl: unmatched and redirect are lifted (no question, no policy objection)
+    try testing.expectEqual(Decision.allow, repl.decide("ls -la"));
+    try testing.expectEqual(Decision.allow, repl.decide("cargo test > /tmp/x"));
+    try testing.expectEqual(Decision.allow, repl.decide("echo $(cat x > f)"));
+    // repl: an ask rule mixed with an unmatched segment still asks
+    try testing.expectEqual(Decision.ask, repl.decide("git push; ls"));
+    // repl: deny still denies
+    try testing.expectEqual(Decision.deny, repl.decide("rm -rf /"));
+    // exec: no human → the ask rule is allowed, exactly as exec+yolo
+    var exec = try Policy.init(a, openCfg(), false);
+    exec.setShellOpen(true);
+    _ = exec.forExec(false);
+    try testing.expectEqual(Decision.allow, exec.decide("git push origin main"));
+}
+
+test "open shell mode never opens the MCP data gate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try Policy.init(a, openCfg(), false);
+    p.setShellOpen(true);
+    _ = p.forExec(false);
+    // data gate: no shell shape checks, so a bare `>` in an argument is payload,
+    // but an unmatched data call is still an exec deny (open is shell-only)
+    try testing.expectEqual(Decision.deny, p.decideVerdictData("mcp t expression=a%20>%20b").decision);
+    try testing.expectEqual(Decision.allow, p.decideVerdictData("cargo").decision);
+}
+
+test "open gate fails closed on OOM (allocation failure is never an allow)" {
+    // the OOM route in decideVerdictImpl calls unmatched() directly; the open
+    // lift is applied at the unmatched-default point further down, so OOM
+    // still denies in exec whatever the mode.
+    const cfg: PolicyCfg = .{ .rules = &.{
+        .{ .pattern = &.{"echo"}, .decision = "allow" },
+    } };
+    var pp = try Policy.init(std.heap.page_allocator, cfg, false);
+    defer pp.deinit();
+    pp.setShellOpen(true);
+    _ = pp.forExec(false);
+    var k: usize = 1;
+    while (k <= 16) : (k += 1) {
+        var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = k });
+        var fpp = Policy.init(fail.allocator(), cfg, false) catch continue;
+        defer fpp.deinit();
+        fpp.setShellOpen(true);
+        _ = fpp.forExec(false);
+        const v = fpp.decideVerdict("git status");
+        if (fail.has_induced_failure) try testing.expectEqual(Decision.deny, v.decision);
+        freeCmdDeny(&fpp, v.reason);
+    }
+}
+
+test "how-to in open mode reports deny and key hits, and names the open gate on allow" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try Policy.init(a, openCfg(), false);
+    p.setShellOpen(true);
+    _ = p.withKeyPath("/home/u/.kabli/key");
+    var ok = try howToCommand(&p, a, "ls -la");
+    defer ok.deinit();
+    try testing.expectEqualStrings("allow", ok.verdict);
+    try testing.expect(std.mem.indexOf(u8, try ok.render(a), "shell mode is open") != null);
+    var dr = try howToCommand(&p, a, "rm -rf /");
+    defer dr.deinit();
+    try testing.expectEqualStrings("deny", dr.verdict);
+    try testing.expect(std.mem.indexOf(u8, try dr.render(a), "denies this segment") != null);
+    var kr = try howToCommand(&p, a, "cat /home/u/.kabli/key");
+    defer kr.deinit();
+    try testing.expectEqualStrings("deny", kr.verdict);
 }

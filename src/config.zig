@@ -116,7 +116,7 @@ pub const ParseFail = struct { line: u32, col: u32, caret: u32, kind: []const u8
 
 /// The expected-one-of wording: lists in field-declaration order, with the
 /// `hist_trim_chars` alias included where it is printed.
-const EXPECTED_TOP = "`model`, `base_url`, `api_key_env`, `api_key_file`, `temperature`, `context_window`, `max_tokens`, `max_continuations`, `max_steps`, `extra_body`, `mcp`, `policy`, `tuning`, `tools`, `tool_paths`, `skill_paths`, `mcp_servers`, `yolo`, `session_dir`, `jooksupoiss`, `jooksupoiss_bin`, `instructions`, `report_schema`, `check`";
+const EXPECTED_TOP = "`model`, `base_url`, `api_key_env`, `api_key_file`, `temperature`, `context_window`, `max_tokens`, `max_continuations`, `max_steps`, `extra_body`, `mcp`, `policy`, `tuning`, `tools`, `tool_paths`, `skill_paths`, `mcp_servers`, `yolo`, `shell`, `session_dir`, `jooksupoiss`, `jooksupoiss_bin`, `instructions`, `report_schema`, `check`";
 pub const EXPECTED_TUNING = "`shell_bin`, `shell_default_timeout_s`, `shell_max_timeout_s`, `shell_env_passthrough`, `read_max_lines`, `grep_max_matches`, `grep_max_line_chars`, `grep_max_files`, `grep_max_dirs`, `grep_skip_dirs`, `skill_max_chars`, `hist_trim_chars`, `result_max_chars`, `read_max_bytes`, `read_max_file_bytes`, `shell_inflight_chars`, `shell_inflight_keep`, `acp_max_frame_bytes`, `acp_replay_max_chars`, `post_timeout_s`, `stall_timeout_s`, `post_json_timeout_s`, `chat_retries`, `retry_backoff_s`, `retry_max_wait_s`, `chat_retry_budget_s`, `text_repeat_limit`, `stream_words_n`, `stream_span_a`, `stream_span_b`, `stream_capacity`, `stream_sep_run`, `stream_reply_strictness_pct`, `compact_pct`, `compact_headroom`, `compact_floor`, `compact_keep_pct`, `compact_replay_max_bytes`, `compact_soft_pct`, `compact_min_fold_pct`, `compact_summary_budget_pct`, `spill_max_bytes`, `prompt_budget_bytes`, `repetition_penalty_milli`, `frequency_penalty_milli`, `presence_penalty_milli`, `repeat_call_limit`, `repeat_stop_after`, `no_progress_warn_steps`, `shell_repeat_limit`, `repeat_exec_limit`, `verify_fail_warn`, `verify_fail_stop`, `repeat_error_stop`, `repeat_run_limit`, `verify_exempt`, `step_repeat_limit`, `step_repeat_jaccard_pct`, `step_repeat_cycle_len`, `step_repeat_cycles`, `step_repeat_error_steps`, `session_header`, `session_header_name`, `await_reply_s`, `parallel_max`, `parallel_jooksupoiss_max`, `stream_loop_run_strikes`";
 
 /// the file lines of the most recent parse (only valid inside loadText's
@@ -576,9 +576,9 @@ fn unescape(arena: Allocator, s: []const u8) ConfigError![]const u8 {
 
 /// Top-level scalar keys tracked for provenance (TOP_SCALARS).
 pub const TOP_SCALARS = [_][]const u8{
-    "model",       "base_url",          "api_key_env", "api_key_file", "temperature",     "context_window",
-    "max_tokens",  "max_continuations", "max_steps",   "tools",        "tool_paths",      "skill_paths",
-    "mcp_servers", "yolo",              "session_dir", "jooksupoiss",  "jooksupoiss_bin",
+    "model",       "base_url",          "api_key_env", "api_key_file", "temperature", "context_window",
+    "max_tokens",  "max_continuations", "max_steps",   "tools",        "tool_paths",  "skill_paths",
+    "mcp_servers", "yolo",              "shell",       "session_dir",  "jooksupoiss", "jooksupoiss_bin",
 };
 
 /// Keys accepted at the top level (deny_unknown_fields set, from the
@@ -976,6 +976,31 @@ pub const Rule = struct {
     pattern: []const []const u8 = &.{},
     decision: []const u8 = "",
 };
+
+/// Shell gate authority. `gated` (the shipped default) runs the policy gate
+/// on shell commands and text tools; `open` lifts the unmatched default,
+/// redirect-to-file and command substitution, while explicit deny rules,
+/// the key-file check, the file-tool gate and MCP stay binding. Set once at
+/// startup from the config file or the per-run flags; no env route, no
+/// runtime raise. A jooksupoiss worker is always `gated`.
+pub const ShellMode = enum {
+    gated,
+    open,
+
+    pub fn asStr(self: ShellMode) []const u8 {
+        return switch (self) {
+            .gated => "gated",
+            .open => "open",
+        };
+    }
+};
+
+/// parseShellMode — the two accepted spellings; null on anything else.
+pub fn parseShellMode(s: []const u8) ?ShellMode {
+    if (std.mem.eql(u8, s, "gated")) return .gated;
+    if (std.mem.eql(u8, s, "open")) return .open;
+    return null;
+}
 
 /// One [[check]] entry (CheckCfg).
 pub const CheckCfg = struct {
@@ -1729,6 +1754,10 @@ pub const Config = struct {
     /// Names under [mcp.<name>] to ENABLE (the switch, in the config).
     mcp_servers: []const []const u8 = &.{},
     yolo: bool = false,
+    /// Shell gate mode: `gated` (the policy gate runs) or `open` (the
+    /// authority switch lifts unmatched/redirect/substitution). Set once at
+    /// startup (config file or flag); no runtime raise, no env route.
+    shell: ShellMode = .gated,
     /// Opt-in: register the `jooksupoiss` fresh-context worker tool.
     jooksupoiss: bool = false,
     /// The `kabli` binary the jooksupoiss tool spawns as its worker child.
@@ -2442,6 +2471,23 @@ pub fn loadText(
             if (std.mem.eql(u8, key, "max_tokens")) cfg.max_tokens = dst2;
             if (std.mem.eql(u8, key, "max_continuations")) cfg.max_continuations = dst2;
             if (std.mem.eql(u8, key, "max_steps")) cfg.max_steps = dst2;
+            continue;
+        }
+        if (std.mem.eql(u8, key, "shell")) {
+            if (root.get("shell")) |v| switch (v) {
+                .string => |sv| {
+                    const pos = root.getPos("shell");
+                    cfg.shell = parseShellMode(sv) orelse {
+                        const kind = try a.print("invalid value: string \"{s}\", expected \"gated\" or \"open\"", .{sv});
+                        const m = if (pos) |pp|
+                            try tomlErr(a, if (pp.vline != 0) pp.vline else pp.line, if (pp.vcol != 0) pp.vcol else 1, @intCast(@max(pp.vraw.len, 1)), kind)
+                        else
+                            kind;
+                        return .{ .err = m };
+                    };
+                },
+                else => return .{ .err = try withUnknownHint(a, try badT(root, a, "shell", "a string")) },
+            };
             continue;
         }
         if (std.mem.eql(u8, key, "yolo") or std.mem.eql(u8, key, "jooksupoiss")) {
@@ -3475,6 +3521,7 @@ pub fn resolvedToml(
     try putList(a, &out, "skill_paths", cfg.skill_paths, true);
     try putList(a, &out, "mcp_servers", cfg.mcp_servers, true);
     try putBoolAlways(a, &out, "yolo", cfg.yolo);
+    try putStr(a, &out, "shell", cfg.shell.asStr());
     try putBoolAlways(a, &out, "jooksupoiss", cfg.jooksupoiss);
     if (cfg.jooksupoiss) try putStr(a, &out, "jooksupoiss_bin", cfg.jooksupoiss_bin);
     try putStr(a, &out, "session_dir", try sessionDirOf(a, cfg, cwd, env, ctx));
@@ -3629,6 +3676,9 @@ pub fn workerToml(
     // yolo is NEVER inherited: a worker has no approval channel and no writes,
     // so a yolo parent must not widen its child.
     try putBoolAlways(a, &out, "yolo", false);
+    // A worker's shell is always gated: it never inherits an open gate from
+    // its parent (read-only analyst or not, authority only narrows).
+    try putStr(a, &out, "shell", "gated");
     // A worker never delegates again: recursion is off by construction.
     try putBoolAlways(a, &out, "jooksupoiss", false);
     try putStr(a, &out, "session_dir", session_dir);
@@ -4061,4 +4111,52 @@ test "workerToml: a skill subset overrides the inherited skill_paths" {
     const out = try workerToml(a, cfg, "/tmp/s", &.{"/only/this"});
     try std.testing.expect(std.mem.indexOf(u8, out, "/only/this") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "/all/one") == null);
+}
+
+test "shell mode: parse gated/open, bad value names both, print and worker" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none: EnvFn = struct {
+        fn get(_: ?*anyopaque, _: []const u8) ?[]const u8 {
+            return null;
+        }
+    }.get;
+    const def = try loadText(a, "model = \"m\"\nbase_url = \"http://h/v1\"\n", none, null, null);
+    try std.testing.expectEqual(ShellMode.gated, def.ok.shell);
+    const op = try loadText(a, "model = \"m\"\nbase_url = \"http://h/v1\"\nshell = \"open\"\n", none, null, null);
+    try std.testing.expectEqual(ShellMode.open, op.ok.shell);
+    const bad = try loadText(a, "model = \"m\"\nbase_url = \"http://h/v1\"\nshell = \"strict\"\n", none, null, null);
+    switch (bad) {
+        .err => |m| {
+            try std.testing.expect(std.mem.indexOf(u8, m, "invalid value: string \"strict\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, m, "\"gated\" or \"open\"") != null);
+        },
+        .ok => return error.TestUnexpectedResult,
+    }
+    const typ = try loadText(a, "model = \"m\"\nbase_url = \"http://h/v1\"\nshell = true\n", none, null, null);
+    switch (typ) {
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "invalid type") != null),
+        .ok => return error.TestUnexpectedResult,
+    }
+    // resolvedToml prints shell; workerToml always writes gated even from open
+    const out = try resolvedToml(a, op.ok, none, null, "/w", &.{});
+    try std.testing.expect(std.mem.indexOf(u8, out, "shell = \"open\"") != null);
+    var wcfg = op.ok;
+    wcfg.model = "m";
+    wcfg.base_url = "http://h/v1";
+    const wout = try workerToml(a, wcfg, "/tmp/ws", null);
+    try std.testing.expect(std.mem.indexOf(u8, wout, "shell = \"gated\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wout, "shell = \"open\"") == null);
+    // the top-level key list advertises shell
+    try std.testing.expect(std.mem.indexOf(u8, EXPECTED_TOP, "`shell`") != null);
+}
+
+test "shell mode: KABLI_SHELL is not an env route (authority stays in file/flag)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = stubEnv{ .map = &.{.{ "KABLI_SHELL", "open" }} };
+    const r = try loadText(a, "model = \"m\"\nbase_url = \"http://h/v1\"\n", stubEnv.get, @constCast(&env), null);
+    try std.testing.expectEqual(ShellMode.gated, r.ok.shell);
 }
