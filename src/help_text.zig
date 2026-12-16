@@ -213,9 +213,9 @@ pub const HELP_LONG = (
     \\ strike-retry presence penalty in milli-units, 300 = 0.3; 0 = off
     \\ ([tuning] key `presence_penalty_milli`)
     \\ --session-header-name <SESSION_HEADER_NAME>
-    \\ name of the per-conversation header ([tuning] key `session_header_name`)
+    \\ name of the per-conversation routing-affinity header ([tuning] key `session_header_name`; not a protocol session id)
     \\ --session-header
-    \\ send the per-conversation session header ([tuning] key `session_header`; default on, so --no-session-header turns it off)
+    \\ send the per-conversation routing-affinity header to pin a conversation to one worker ([tuning] key `session_header`; default on, so --no-session-header turns it off; not a protocol session id)
     \\ --no-session-header
     \\ do not send the per-conversation session header
     \\
@@ -608,10 +608,10 @@ pub const HELP_BARE = (
     \\ strike-retry presence penalty in milli-units, 300 = 0.3; 0 = off
     \\ ([tuning] key `presence_penalty_milli`)
     \\ --session-header-name <SESSION_HEADER_NAME>
-    \\ name of the per-conversation header ([tuning] key `session_header_name`)
+    \\ name of the per-conversation routing-affinity header ([tuning] key `session_header_name`; not a protocol session id)
     \\
     \\ --session-header
-    \\ send the per-conversation session header ([tuning] key `session_header`; default on, so --no-session-header turns it off)
+    \\ send the per-conversation routing-affinity header to pin a conversation to one worker ([tuning] key `session_header`; default on, so --no-session-header turns it off; not a protocol session id)
     \\
     \\ --no-session-header
     \\ do not send the per-conversation session header

@@ -1,15 +1,14 @@
 # kabli
 
-AI headless agent runner with safety nets against stuck AI loops.
+Kabli is a headless AI agent runner. Kabli stops the model when the model
+repeats itself, repeats a tool call, or makes no progress.
 
-Driving kabli from a script, harness or another agent? Read
-[docs/FIRST-RUN.md](docs/FIRST-RUN.md) first: run shape, exit codes,
-per-model parameters (`extra_body`) and how to verify a run.
-
-* Linux binaries are **static musl** — no libc dependency, run on Alpine and glibc.
-* macOS binaries are unsigned.
+- Run kabli from a script or a harness: read [docs/FIRST-RUN.md](docs/FIRST-RUN.md).
+- Wire and guard details: read [docs/PECULIARITIES.md](docs/PECULIARITIES.md).
 
 ## Install
+
+Linux builds are static musl. macOS builds are unsigned.
 
 | platform | asset | libc |
 |---|---|---|
@@ -18,11 +17,19 @@ per-model parameters (`extra_body`) and how to verify a run.
 | macOS arm64 | `kabli-<tag>-macos-arm64.tar.gz` | unsigned |
 | macOS x86_64 | `kabli-<tag>-macos-x86_64.tar.gz` | unsigned |
 
-Releases: https://github.com/hillar/kabli/releases — verify with
-`sha256sum -c kabli-<tag>-sha256sums.txt` in the download directory.
+Releases: https://github.com/hillar/kabli/releases
+Verify the download: `sha256sum -c kabli-<tag>-sha256sums.txt`.
 
-Container image (multi-arch `linux/amd64`, `linux/arm64`):
-`ghcr.io/hillar/kabli:<tag>` — built from `Containerfile`, runs as uid `65532`.
+Container image (multi-arch `linux/amd64`, `linux/arm64`), built from
+`Containerfile`. The image runs as uid `65532`.
+
+```sh
+podman pull ghcr.io/hillar/kabli:latest
+```
+
+`:latest` is the newest stable release. For a prerelease or a fixed
+release, use the exact tag: `ghcr.io/hillar/kabli:<tag>`.
+Tags and versions: [github.com/hillar/kabli/pkgs/container/kabli](https://github.com/hillar/kabli/pkgs/container/kabli).
 
 ---
 
@@ -33,49 +40,51 @@ Tegemist on varre otsa kinnitatud pika, täisnurga all või konksjalt painutatud
 ----
 
 
+## Purpose
 
-**Purpose:** Stop the AI from getting stuck, wasting time, or burning through tokens without making progress.
+Kabli stops the model when it gets stuck. Kabli does not let the model
+waste time or tokens on the same mistake.
 
-Think of it as three safety nets.
+### 1. The text repeats
 
-### 1. The AI repeats itself
+Kabli reads the text while the model writes it. If the text repeats, or
+if the punctuation continues without end, kabli stops the stream. Kabli
+tells the model to review the work and to use a different method.
 
-The system watches the AI's text while it is being generated.
+The model gets one more try. If the model gets stuck again, kabli stops
+the loop and tries to collect a final report.
 
-If it detects repeated passages or endless punctuation, it cuts the stream and tells the AI to stop, review what it has actually done, and try a different approach.
+### 2. The model repeats a tool call
 
-The AI gets one chance to recover. If it gets stuck again, the system stops the loop and tries to collect a final report.
+Kabli records each tool call, its arguments and its result. If the model
+calls the same tool with the same arguments and gets the same result,
+kabli does not run the call.
 
-### 2. The AI repeats the same tool call
+A different result is progress. A different error is not a loop.
 
-The system remembers which tools the AI called, with which arguments, and what they returned.
+### 3. The model repeats a failed approach
 
-If the AI keeps running the same command and getting the same result, the system can block the repeated call.
+An optional detector finds cycles, the same error again, and almost the
+same tool-call pattern across steps. The detector warns the model or
+starts the same stop and recovery.
 
-It is smart enough to distinguish a genuine change from a repeat: if a command produces a different result, that counts as progress. A command that fails differently is not automatically treated as a loop.
+The detector is off by default.
 
-### 3. The AI repeats the same failed approach
+### Other limits
 
-Sometimes the AI changes its wording but keeps doing essentially the same thing.
+These limits also apply:
 
-An optional detector looks for repeating cycles, recurring errors, and nearly identical tool-call patterns across multiple steps. It can warn the AI or trigger the same stop-and-recovery mechanism.
-
-This detector is disabled by default until real incident data justifies enabling it.
-
-### Other safety limits
-
-Even if none of the repetition detectors catches a problem, the system has additional limits:
-
-* **Step limit:** Stops excessive model requests.
-
-* **Continue budget:** Prevents endless automatic retries.
-
-* **No-progress limit:** Forces the AI to produce a report when tool-using steps keep going without a meaningful reply.
-
-* **Final report:** After certain stops, makes one last request to collect a report, if possible.
+* **Step limit:** stops too many model requests.
+* **Continue budget:** stops automatic retries without end.
+* **No-progress limit:** makes the model write a report when tool steps
+  continue without a meaningful reply.
+* **Final report:** after a stop, kabli sends one last request and collects
+  the report, if the run has a report schema.
 
 ## The basic idea
 
-It detects the problem, interrupts it, allows one meaningful recovery attempt where appropriate, and stops if the problem continues.
+Kabli finds the problem, gives the model one more try, and stops the run
+if the problem continues.
 
-**In plain English: the AI is allowed to make mistakes, but it is not allowed to get stuck making the same mistake indefinitely.**
+**The model can make a mistake. The model cannot make the same mistake
+without end.**

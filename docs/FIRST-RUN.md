@@ -3,7 +3,9 @@
 How to drive `kabli` from a script, a harness or another agent.
 `kabli --help` is the full reference; this page is the run shape and the
 pitfalls. If a section is too long for you, jump to the `docs/HOWTO-*.md`
-link in its heading.
+link in its heading. For wire-level surprises (no session id, prefix
+caching, system prompt, repetition detection), read
+[PECULIARITIES.md](PECULIARITIES.md).
 
 kabli is a headless runner: it takes a prompt, talks to an
 OpenAI-compatible chat endpoint, runs tools, and **reports through exit
@@ -79,6 +81,8 @@ the `stop` kind in the session log as the machine-readable result.
 
 A report can also arrive *during* the run (the model calls `report` when
 it is done): that ends the run with exit 0 and `--report-out` written.
+If the model puts the answer in the report text, read the schema field,
+not the prose.
 
 ## 3. Per-model parameters live in `extra_body` → [HOWTO-THINKING.md](HOWTO-THINKING.md)
 
@@ -98,7 +102,8 @@ tokens.** Keep the per-provider map in the harness.
 
 To verify thinking is actually on, run with `--dump-wire` and read the
 wire file: the request body shows what you sent, the reply shows the
-reasoning text — empty reasoning means the model was not thinking.
+reasoning text — empty reasoning means the model was not thinking. See
+[PECULIARITIES.md](PECULIARITIES.md) section 4.
 
 ## 4. Policy you will trip on → [HOWTO-POLICY.md](HOWTO-POLICY.md)
 
