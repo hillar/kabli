@@ -3708,7 +3708,7 @@ fn runRepl(
 
     tools_shell.spawnOrphanReaper();
 
-    outLn2(io, try a.print("kabli {s} — model {s} @ {s}\n", .{ "0.1.0", ep.model, ep.base }));
+    outLn2(io, try a.print("kabli {s} — model {s} @ {s}\n", .{ help_text.version, ep.model, ep.base }));
     printEndpointBanner(ep.source, ep.base, ep.model);
     outLn2(io, try a.print("cwd {s} · session {s} · /help for commands\n", .{ cwd, roll.id }));
 

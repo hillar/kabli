@@ -1189,9 +1189,12 @@ pub const HELP_SKILL =
     \\ the conversation only when the model asks.
 ;
 
-pub const VERSION =
-    \\kabli 0.1.0
-;
+/// The one place the product version is written. `--version`, the repl
+/// banner and the ACP `agentInfo.version` all read it; the release workflow
+/// names assets from the git tag, so the tag and this string move together.
+pub const version = "0.1.1";
+
+pub const VERSION = "kabli " ++ version;
 
 pub const USAGE_BASIC = "Usage: kabli [OPTIONS] [COMMAND]";
 

@@ -24,6 +24,7 @@ const config = @import("config.zig");
 const policy = @import("policy.zig");
 const skills = @import("skills.zig");
 const agent = @import("agent.zig");
+const help_text = @import("help_text.zig");
 
 /// ACP protocol version this build speaks. Bumped only for a breaking wire
 /// change, and then `ACP_MIN_PROTOCOL_VERSION` moves with it.
@@ -1369,7 +1370,7 @@ pub fn dispatchFrame(self: *Srv, fr: Frame) !void {
             .{ "agentInfo", obj(a, &.{
                 .{ "name", str("kabli") },
                 .{ "title", str("Kabli") },
-                .{ "version", str("0.1.0") },
+                .{ "version", str(help_text.version) },
                 .{ "protocolVersion", std.json.Value{ .integer = ACP_PROTOCOL_VERSION } },
                 .{ "protocolVersionMin", std.json.Value{ .integer = ACP_MIN_PROTOCOL_VERSION } },
             }) },
