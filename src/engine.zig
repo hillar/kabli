@@ -591,14 +591,17 @@ pub const Engine = struct {
         return self.budget.max_steps;
     }
 
-    /// Seconds left until the run's hard deadline (`.awake` monotonic; host
-    /// sleep excluded), or null when no time budget is armed. 0 when expired.
-    /// A tool whose work could outlive the run clamps its own timeout to
-    /// this. `now_ns` is the current `.awake` timestamp in ns.
+    /// Seconds left until the run's WORK deadline (limit − reserve; `.awake`
+    /// monotonic, host sleep excluded), or null when no time budget is
+    /// armed. 0 when expired. A tool whose work could outlive the run clamps
+    /// its own timeout to this. `now_ns` is the current `.awake` timestamp
+    /// in ns.
     pub fn timeLeftSeconds(self: *const Engine, now_ns: u64) ?u64 {
         const tb = self.time_budget;
         if (!tb.isOn()) return null;
-        return tb.leftSeconds(now_ns);
+        // to the WORK deadline, not the hard limit: the reserve at the end
+        // belongs to the final report and must not be spent on other work
+        return tb.workLeftSeconds(now_ns);
     }
 
     /// Test-only shape: callers that run turns must bind their own storage

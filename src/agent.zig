@@ -2044,7 +2044,7 @@ const SummarizerDriver = struct {
         const post = self.eng.post orelse return error.NoTransport;
         // the run deadline (if armed) clamps the summary request's timeout
         // too: a fold cannot outlive the run
-        post.setDeadline(if (self.eng.time_budget.isOn()) self.eng.time_budget.deadline_ns else null);
+        post.setDeadline(if (self.eng.time_budget.isOn()) self.eng.time_budget.work_deadline_ns else null);
         defer post.setDeadline(null);
         const msg = client.chatPlain(a, self.eng.io orelse return error.NoTransport, cfg, post.*, self.eng.model, self.eng.base_url, req, self.eng.cancel, null) catch
             return error.SummarizeFailed;
@@ -2615,7 +2615,9 @@ pub fn turn(
                     &aborted_usage,
                     pen,
                     null,
-                    if (tbudget.isOn()) tbudget.deadline_ns else null,
+                    // the work deadline, not the hard limit: the reserve at
+                    // the end is for the final report only
+                    if (tbudget.isOn()) tbudget.work_deadline_ns else null,
                 );
                 const res = rr catch |e| {
                     held.deinit(a);
@@ -3547,6 +3549,18 @@ pub fn turn(
         // The time budget's work deadline passed: the loop ended on purpose.
         // Request the report inside the derived reserve (one attempt,
         // bounded by the time left until the total deadline).
+        // The soft note (only when the limit is >= 30 s) may have been due at
+        // this very point or skipped when a request was cut mid-flight; push
+        // it once before the finalization note so the model sees the reason.
+        const tb_end = eng.time_budget;
+        if (!time_note_sent and tb_end.warn_ns != 0) {
+            time_note_sent = true;
+            const tnow0 = awakeNowNs(io);
+            const left_s = @max(1, tb_end.leftSeconds(tnow0));
+            const soft = try timeSoftNote(a, left_s);
+            uiNote(eng, soft);
+            try pushLog(a, eng, sess, wire.ChatMessage.user(soft));
+        }
         const note = FINAL_REPORT_TIME;
         uiNote(eng, note);
         try pushLog(a, eng, sess, wire.ChatMessage.user(note));
@@ -6209,4 +6223,30 @@ test "time budget: runTurn derives the budget from max_run_seconds and skips the
     try testing.expect(h2.eng.time_budget.isOn());
     try testing.expectEqual(@as(u64, 30), h2.eng.time_budget.limit_s);
     try testing.expectEqual(@as(u64, 6), h2.eng.time_budget.reserve_s);
+}
+
+test "time budget: a timeout stop with a >=30s limit pushes the soft note once before the finalization note" {
+    var t = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try frameText(a, "late", "stop");
+    var h = try mkHarness(a, t.io(), &.{f}, 5, 0, .{});
+    defer h.sess.deinit(a);
+    // a limit >= 30 has a warn point; armed long ago so the work deadline is
+    // expired when the loop starts (the mid-request-cut case lands here too)
+    h.eng.time_budget = engine.TimeBudget.start(0, 60);
+    const reg = [_]engine.Tool{echo_tool};
+    const stop = try turn(a, h.eng, h.sess, &reg, &.{}, false);
+    try testing.expectEqual(Stop.timeout, stop);
+    var soft: usize = 0;
+    var hard: usize = 0;
+    for (h.sess.messages.items) |m| {
+        const c = m.content orelse continue;
+        if (std.mem.startsWith(u8, c, "[Time limit: about ")) soft += 1;
+        if (std.mem.startsWith(u8, c, "[The time limit was reached.")) hard += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), soft);
+    try testing.expectEqual(@as(usize, 1), hard);
 }
