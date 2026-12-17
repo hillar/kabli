@@ -126,6 +126,37 @@ The prompt has a hard size limit: the tuning key `prompt_budget_bytes`.
 Kabli uses five layers. Each layer has its own tuning keys. Run
 `kabli --print-config` to read the values.
 
+### 7.0. Steps, turns and budgets
+
+A step is one model request and the tool calls of its reply. Several
+tool calls in one reply cost one step.
+
+A turn is one user prompt and the steps that answer it. `exec` has one
+turn. `repl` and ACP get a new turn for each prompt. `--resume` starts a
+new turn.
+
+Kabli limits a turn with three budgets:
+
+| key | unit | default | scope |
+|---|---|---|---|
+| `max_steps` | steps | 32 | one turn |
+| `max_continuations` | auto-continues after a cut reply | 3 | one turn |
+| `max_run_seconds` | active time, seconds | 0 (off) | one turn |
+
+Other limits are per request, not per turn: `post_timeout_s` (default
+600 s), `stall_timeout_s` (default 120 s), `shell_default_timeout_s`
+(default 30 s) and `shell_max_timeout_s` (default 600 s).
+
+A stop ends the turn. A step limit gives `step_limit` (exit 4). The
+repetition guards give `repeat_loop` or `no_progress` (exit 4) and
+`stream_loop` (exit 7). A full context gives `context_exhausted` (exit
+8). A time limit gives `timeout` (exit 9). With a report schema, a stop
+can still deliver a report. The full exit-code table is in the exec help
+and in [FIRST-RUN.md](FIRST-RUN.md) section 2.
+
+The guards are in sections 7.1 to 7.6. The time limit is in section
+7.7. Operator examples are in [FIRST-RUN.md](FIRST-RUN.md) section 2.
+
 ### 7.1. Repetition inside one response
 
 The stream detector is in `src/guard.zig`. Kabli runs two instances: one
@@ -195,12 +226,6 @@ number of steps depends on the model, not on a kabli limit.
 
 ### 7.7. The time limit
 
-Kabli has no time limit by default. Each request has `post_timeout_s`
-(default 600 s), each shell command has `shell_max_timeout_s` (default
-600 s), and `max_steps` limits the number of steps. A slow endpoint can
-therefore keep a run alive for a long time while each limit is
-respected.
-
 The top-level key `max_run_seconds` (default 0 = off) sets one limit for
 the whole run. The clock starts at the first request and uses the
 `.awake` monotonic clock. That clock stops while the host sleeps, so the
@@ -216,13 +241,17 @@ connect, write, head, body and shell timeouts to the time left. A retry
 wait that would cross the limit is not taken.
 
 A soft note (`[Time limit: about Ns left. ...]`) goes out once at 80 %
-when the limit is at least 30 s. A stopped run has stop `timeout` and
-exit code 9. This is not `timeout(1)`'s 124. The session file stays
-valid. The `end` row names `stop: timeout` and `report: delivered` or
-`missing`. The report file is written only if the report arrived. The
-session log also has a `time_budget` event with the start time, the
-limit and the reserve. The checks do not run on a timeout stop, and the
-`--checks-out` file says `skipped`.
+when the limit is at least 30 s. For a limit up to 150 s, the reserve
+is `limit / 5`. The 80 % point is then the same as the work stop. For a
+limit above 150 s, the reserve stops at 30 s and the note comes first.
+
+A stopped run has stop `timeout` and exit code 9. This is not
+`timeout(1)`'s 124. The session file stays valid. The `end` row names
+`stop: timeout` and `report: delivered` or `missing`. The report file is
+written only if the report arrived. The session log also has a
+`time_budget` event with the start time, the limit and the reserve. The
+checks do not run on a timeout stop, and the `--checks-out` file says
+`skipped`.
 
 A jooksupoiss worker gets a share of the parent's budget. The share is
 the parent's remaining time minus the parent's reserve. If no share is
