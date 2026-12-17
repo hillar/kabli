@@ -193,6 +193,37 @@ Kabli dispatches all tool calls of one model response in one step. The
 key `parallel_max` (default 1: serial) only overlaps safe calls. The
 number of steps depends on the model, not on a kabli limit.
 
+### 7.7. The time limit
+
+Kabli has no time limit by default. Each request has `post_timeout_s`
+(default 600 s), each shell command has `shell_max_timeout_s` (default
+600 s), and `max_steps` limits the number of steps. A slow endpoint can
+therefore keep a run alive for a long time while each limit is
+respected.
+
+The top-level key `max_run_seconds` (default 0 = off) sets one limit for
+the whole run. The clock starts at the first request and uses the
+`.awake` monotonic clock. That clock stops while the host sleeps, so the
+limit counts active time, not wall-clock. The limit does not count
+startup. A `--resume` and each repl or ACP prompt get their own limit.
+
+The limit adds no grace time. Kabli reserves the last part of the limit
+for the final report: `min(30 s, limit / 5)`, at least 1 s. The work
+stops at `limit − reserve`. Kabli then asks for the report once, with a
+request timeout of the time left. The process exits by the limit. A
+silent endpoint cannot overrun the limit, because kabli clamps the
+connect, write, head, body and shell timeouts to the time left. A retry
+wait that would cross the limit is not taken.
+
+A soft note (`[Time limit: about Ns left. ...]`) goes out once at 80 %
+when the limit is at least 30 s. A stopped run has stop `timeout` and
+exit code 9. This is not `timeout(1)`'s 124. The session file stays
+valid. The `end` row names `stop: timeout` and `report: delivered` or
+`missing`. The report file is written only if the report arrived. The
+session log also has a `time_budget` event with the start time, the
+limit and the reserve. The checks do not run on a timeout stop, and the
+`--checks-out` file says `skipped`.
+
 ## 8. The dumpable flag on Linux
 
 On Linux, kabli clears the dumpable flag after it reads the API key.

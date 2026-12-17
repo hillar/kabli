@@ -88,6 +88,25 @@ not the prose.
 the cap and still deliver a report: exit 4 plus `--report-schema` gives
 the report. Raise `--max-steps` for those runs.
 
+`max_run_seconds` (default 0 = off) caps the run's total time. It counts
+active model work from the first request, not startup, and not host
+sleep: the clock pauses while a laptop sleeps, so this is active time,
+not wall-clock. `--resume` and each repl/ACP prompt get their own limit.
+The last part of the limit is reserved for the final report
+(`min(30 s, limit/5)`, at least 1 s): the work stops at
+`limit − reserve`, the report is requested inside the reserve, and the
+process exits by the limit. The request, connect, write and shell
+timeouts are clamped to the time left, so a silent endpoint cannot
+overrun it. A soft note (`[Time limit: about Ns left. ...]`) is sent
+once at 80% when the limit is at least 30 s. Stop is `timeout`, exit 9
+(not `timeout(1)`'s 124): the session file has an `end` row with
+`stop: timeout` and `report: delivered|missing`, and the report file is
+written only if the report arrived. The session log records a
+`time_budget` event with the start time, the limit and the reserve, so a
+reader computes the real window. The run's checks are not run on a
+timeout stop and `--checks-out` says `skipped`. Coordinators that count
+from process launch should leave a margin for startup.
+
 ## 3. Per-model parameters live in `extra_body` → [HOWTO-THINKING.md](HOWTO-THINKING.md)
 
 kabli has no `--thinking` flag and no vendor-compat table. Whatever the

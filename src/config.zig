@@ -116,7 +116,7 @@ pub const ParseFail = struct { line: u32, col: u32, caret: u32, kind: []const u8
 
 /// The expected-one-of wording: lists in field-declaration order, with the
 /// `hist_trim_chars` alias included where it is printed.
-const EXPECTED_TOP = "`model`, `base_url`, `api_key_env`, `api_key_file`, `temperature`, `context_window`, `max_tokens`, `max_continuations`, `max_steps`, `extra_body`, `mcp`, `policy`, `tuning`, `tools`, `tool_paths`, `skill_paths`, `mcp_servers`, `yolo`, `shell`, `session_dir`, `jooksupoiss`, `jooksupoiss_bin`, `instructions`, `report_schema`, `check`";
+const EXPECTED_TOP = "`model`, `base_url`, `api_key_env`, `api_key_file`, `temperature`, `context_window`, `max_tokens`, `max_continuations`, `max_steps`, `max_run_seconds`, `extra_body`, `mcp`, `policy`, `tuning`, `tools`, `tool_paths`, `skill_paths`, `mcp_servers`, `yolo`, `shell`, `session_dir`, `jooksupoiss`, `jooksupoiss_bin`, `instructions`, `report_schema`, `check`";
 pub const EXPECTED_TUNING = "`shell_bin`, `shell_default_timeout_s`, `shell_max_timeout_s`, `shell_env_passthrough`, `read_max_lines`, `grep_max_matches`, `grep_max_line_chars`, `grep_max_files`, `grep_max_dirs`, `grep_skip_dirs`, `skill_max_chars`, `hist_trim_chars`, `result_max_chars`, `read_max_bytes`, `read_max_file_bytes`, `shell_inflight_chars`, `shell_inflight_keep`, `acp_max_frame_bytes`, `acp_replay_max_chars`, `post_timeout_s`, `stall_timeout_s`, `post_json_timeout_s`, `chat_retries`, `retry_backoff_s`, `retry_max_wait_s`, `chat_retry_budget_s`, `text_repeat_limit`, `stream_words_n`, `stream_span_a`, `stream_span_b`, `stream_capacity`, `stream_sep_run`, `stream_reply_strictness_pct`, `compact_pct`, `compact_headroom`, `compact_floor`, `compact_keep_pct`, `compact_replay_max_bytes`, `compact_soft_pct`, `compact_min_fold_pct`, `compact_summary_budget_pct`, `spill_max_bytes`, `prompt_budget_bytes`, `repetition_penalty_milli`, `frequency_penalty_milli`, `presence_penalty_milli`, `repeat_call_limit`, `repeat_stop_after`, `no_progress_warn_steps`, `shell_repeat_limit`, `repeat_exec_limit`, `verify_fail_warn`, `verify_fail_stop`, `repeat_error_stop`, `repeat_run_limit`, `verify_exempt`, `step_repeat_limit`, `step_repeat_jaccard_pct`, `step_repeat_cycle_len`, `step_repeat_cycles`, `step_repeat_error_steps`, `session_header`, `session_header_name`, `await_reply_s`, `parallel_max`, `parallel_jooksupoiss_max`, `stream_loop_run_strikes`";
 
 /// the file lines of the most recent parse (only valid inside loadText's
@@ -576,9 +576,10 @@ fn unescape(arena: Allocator, s: []const u8) ConfigError![]const u8 {
 
 /// Top-level scalar keys tracked for provenance (TOP_SCALARS).
 pub const TOP_SCALARS = [_][]const u8{
-    "model",       "base_url",          "api_key_env", "api_key_file", "temperature", "context_window",
-    "max_tokens",  "max_continuations", "max_steps",   "tools",        "tool_paths",  "skill_paths",
-    "mcp_servers", "yolo",              "shell",       "session_dir",  "jooksupoiss", "jooksupoiss_bin",
+    "model",           "base_url",          "api_key_env", "api_key_file",    "temperature", "context_window",
+    "max_tokens",      "max_continuations", "max_steps",   "max_run_seconds", "tools",       "tool_paths",
+    "skill_paths",     "mcp_servers",       "yolo",        "shell",           "session_dir", "jooksupoiss",
+    "jooksupoiss_bin",
 };
 
 /// Keys accepted at the top level (deny_unknown_fields set, from the
@@ -761,6 +762,11 @@ pub const defaults = struct {
 pub const default_context_window: u64 = 786432;
 pub const default_max_tokens: u64 = 8192;
 pub const default_max_steps: u64 = 32;
+/// Total run time limit, seconds. 0 = off (the default): no run-level wall
+/// clock bound exists. A positive value bounds the whole run's model work
+/// (active time, not wall-clock: the clock does not count host sleep); the
+/// reserve for the final report is derived, not configured.
+pub const default_max_run_seconds: u64 = 0;
 
 /// Operator tuning: every bound that isn't a safety invariant (/// Tuning). Field defaults = compiled defaults (mod d); env routes in
 /// applyTuningEnv override file which overrides these.
@@ -1739,6 +1745,9 @@ pub const Config = struct {
     max_tokens: ?u64 = null,
     max_continuations: ?u64 = null,
     max_steps: ?u64 = null,
+    /// Run time limit, seconds; null or 0 = no limit. Bounds all model work of
+    /// one invocation (a `--resume` gets its own limit).
+    max_run_seconds: ?u64 = null,
     /// Backend-specific keys merged verbatim into the request body.
     extra_body: ?std.json.Value = null,
     /// Declared MCP servers. Declaration is NOT enablement (see mcp_servers).
@@ -1796,6 +1805,9 @@ pub const Config = struct {
     }
     pub fn maxStepsOrDefault(self: Config) u64 {
         return self.max_steps orelse default_max_steps;
+    }
+    pub fn maxRunSecondsOrDefault(self: Config) u64 {
+        return self.max_run_seconds orelse default_max_run_seconds;
     }
 
     /// configured_base_with — an EMPTY configured value is not
@@ -2463,7 +2475,8 @@ pub fn loadText(
             continue;
         }
         if (std.mem.eql(u8, key, "context_window") or std.mem.eql(u8, key, "max_tokens") or
-            std.mem.eql(u8, key, "max_continuations") or std.mem.eql(u8, key, "max_steps"))
+            std.mem.eql(u8, key, "max_continuations") or std.mem.eql(u8, key, "max_steps") or
+            std.mem.eql(u8, key, "max_run_seconds"))
         {
             var dst2: ?u64 = null;
             if (try u64Opt(root, a, key, &dst2)) |m| return .{ .err = try withUnknownHint(a, m) };
@@ -2471,6 +2484,7 @@ pub fn loadText(
             if (std.mem.eql(u8, key, "max_tokens")) cfg.max_tokens = dst2;
             if (std.mem.eql(u8, key, "max_continuations")) cfg.max_continuations = dst2;
             if (std.mem.eql(u8, key, "max_steps")) cfg.max_steps = dst2;
+            if (std.mem.eql(u8, key, "max_run_seconds")) cfg.max_run_seconds = dst2;
             continue;
         }
         if (std.mem.eql(u8, key, "shell")) {
@@ -2804,6 +2818,7 @@ fn applyTopEnv(
         .{ .key = "max_tokens", .var_name = "KABLI_MAX_TOKENS" },
         .{ .key = "max_continuations", .var_name = "KABLI_MAX_CONTINUATIONS" },
         .{ .key = "max_steps", .var_name = "KABLI_MAX_STEPS" },
+        .{ .key = "max_run_seconds", .var_name = "KABLI_MAX_RUN_SECONDS" },
     };
     for (nums) |t| {
         const v = envU64(env, ctx, t.var_name) catch |e| {
@@ -2824,7 +2839,7 @@ fn setTopText(cfg: *Config, key: []const u8, v: []const u8) void {
 }
 
 fn setTopU64(cfg: *Config, key: []const u8, v: u64) void {
-    if (std.mem.eql(u8, key, "context_window")) cfg.context_window = v else if (std.mem.eql(u8, key, "max_tokens")) cfg.max_tokens = v else if (std.mem.eql(u8, key, "max_continuations")) cfg.max_continuations = v else if (std.mem.eql(u8, key, "max_steps")) cfg.max_steps = v;
+    if (std.mem.eql(u8, key, "context_window")) cfg.context_window = v else if (std.mem.eql(u8, key, "max_tokens")) cfg.max_tokens = v else if (std.mem.eql(u8, key, "max_continuations")) cfg.max_continuations = v else if (std.mem.eql(u8, key, "max_steps")) cfg.max_steps = v else if (std.mem.eql(u8, key, "max_run_seconds")) cfg.max_run_seconds = v;
 }
 
 /// validate — fail closed on every malformed shape the TOML
@@ -2977,6 +2992,8 @@ fn validate(a: Allocator, cfg: Config, checks_validate: ?ChecksValidate) Allocat
         .{ .name = "max_tokens", .v = cfg.max_tokens },
         .{ .name = "max_continuations", .v = cfg.max_continuations },
         .{ .name = "max_steps", .v = cfg.max_steps },
+        // max_run_seconds is deliberately absent: 0 means "no limit" and is
+        // a legal value (the knob is off by default).
     };
     for (tops) |x| {
         if (x.v) |v| if (v == 0) return try a.print("{s} must be positive (got 0)", .{x.name});
@@ -3516,6 +3533,7 @@ pub fn resolvedToml(
     try putNum(a, &out, "max_tokens", cfg.maxTokensOrDefault());
     try putNum(a, &out, "max_continuations", cfg.maxContinuationsOrDefault());
     try putNum(a, &out, "max_steps", cfg.maxStepsOrDefault());
+    try putNum(a, &out, "max_run_seconds", cfg.maxRunSecondsOrDefault());
     try putList(a, &out, "tools", cfg.tools orelse offered, true);
     try putList(a, &out, "tool_paths", cfg.tool_paths, true);
     try putList(a, &out, "skill_paths", cfg.skill_paths, true);
@@ -3650,6 +3668,10 @@ pub fn workerToml(
     try putNum(a, &out, "max_tokens", cfg.maxTokensOrDefault());
     try putNum(a, &out, "max_continuations", cfg.maxContinuationsOrDefault());
     try putNum(a, &out, "max_steps", cfg.maxStepsOrDefault());
+    // max_run_seconds is NOT copied into the worker config. The worker's own
+    // limit is passed on argv (`--max-run-seconds`, the parent's remaining
+    // time), which overrides the config value; a copied value here would be
+    // the parent's full limit, not the child's share.
     // A worker is READ-ONLY: it analyses, it does not act. Its tool set is the
     // pure reads only (narrowed further by the parent's allowlist if one is
     // set) — never shell, writes, MCP, or jooksupoiss. Authority only narrows.
@@ -4159,4 +4181,45 @@ test "shell mode: KABLI_SHELL is not an env route (authority stays in file/flag)
     const env = stubEnv{ .map = &.{.{ "KABLI_SHELL", "open" }} };
     const r = try loadText(a, "model = \"m\"\nbase_url = \"http://h/v1\"\n", stubEnv.get, @constCast(&env), null);
     try std.testing.expectEqual(ShellMode.gated, r.ok.shell);
+}
+
+test "max_run_seconds: top-level, env route, print-config, worker omission, 0 allowed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none: EnvFn = struct {
+        fn get(_: ?*anyopaque, _: []const u8) ?[]const u8 {
+            return null;
+        }
+    }.get;
+    // file value
+    const r = try loadText(a, "model = \"m\"\nbase_url = \"http://h/v1\"\nmax_run_seconds = 600\n", none, null, null);
+    try testing.expectEqual(@as(?u64, 600), r.ok.max_run_seconds);
+    try testing.expectEqual(@as(u64, 600), r.ok.maxRunSecondsOrDefault());
+    try testing.expectEqual(Source.file, r.ok.sources.lookup("max_run_seconds").?);
+    // default: off (0)
+    const d = try loadText(a, "model = \"m\"\nbase_url = \"http://h/v1\"\n", none, null, null);
+    try testing.expectEqual(@as(?u64, null), d.ok.max_run_seconds);
+    try testing.expectEqual(@as(u64, 0), d.ok.maxRunSecondsOrDefault());
+    // env route
+    const e = try loadText(a, "model = \"m\"\nbase_url = \"http://h/v1\"\n", stubEnv.get, @constCast(&(stubEnv{ .map = &.{.{ "KABLI_MAX_RUN_SECONDS", "90" }} })), null);
+    try testing.expectEqual(@as(?u64, 90), e.ok.max_run_seconds);
+    // explicit 0 is legal: the knob is off, not an error
+    const z = try loadText(a, "model = \"m\"\nbase_url = \"http://h/v1\"\nmax_run_seconds = 0\n", none, null, null);
+    switch (z) {
+        .ok => |c| try testing.expectEqual(@as(?u64, 0), c.max_run_seconds),
+        .err => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u64, 0), z.ok.maxRunSecondsOrDefault());
+    // --print-config shows it (0 = off by default) and the file value
+    const dump = try resolvedToml(a, r.ok, none, null, "/w", &.{});
+    try testing.expect(std.mem.indexOf(u8, dump, "max_run_seconds = 600") != null);
+    const ddump = try resolvedToml(a, d.ok, none, null, "/w", &.{});
+    try testing.expect(std.mem.indexOf(u8, ddump, "max_run_seconds = 0") != null);
+    // the worker config NEVER copies it: the child's limit is its share,
+    // passed on argv, which overrides any config value
+    const wout = try workerToml(a, r.ok, "/tmp/ws", null);
+    try testing.expect(std.mem.indexOf(u8, wout, "max_run_seconds") == null);
+    // EXPECTED_TOP advertises it
+    try testing.expect(std.mem.indexOf(u8, EXPECTED_TOP, "max_run_seconds") != null);
 }

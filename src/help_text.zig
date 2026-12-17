@@ -15,7 +15,7 @@ pub const HELP_LONG = (
     \\Usage: kabli [OPTIONS] [COMMAND]
     \\
     \\Commands:
-    \\ exec One-shot non-interactive task (approvals auto-deny; use --yolo to allow; the file tools read_file, write_file, apply_patch, grep and read_skill need matching [[policy.tool_rules]] or --yolo --allow-unmatched — reading is gated as much as writing). The task is the PROMPT argument, or --prompt-file (`-` reads stdin). Exit status: 0 the model finished; 1 the run failed, or the config file could not be loaded; 2 a --tool, --skill, --mcp, --tools, --instructions or --prompt-file name or file is invalid, or the first request cannot fit the context window; 3 the reply was cut by the output limit; 4 stopped by a budget (steps, repeated calls, no progress) before finishing, even if a report was delivered after the stop; 5 ended without a valid report (only with --report-schema); 6 a check (contract or gate) was broken when the run ended; 7 the same answer kept repeating, 8 the work needs more context than the window holds; 130 interrupted, 143 interrupted by SIGTERM
+    \\ exec One-shot non-interactive task (approvals auto-deny; use --yolo to allow; the file tools read_file, write_file, apply_patch, grep and read_skill need matching [[policy.tool_rules]] or --yolo --allow-unmatched — reading is gated as much as writing). The task is the PROMPT argument, or --prompt-file (`-` reads stdin). Exit status: 0 the model finished; 1 the run failed, or the config file could not be loaded; 2 a --tool, --skill, --mcp, --tools, --instructions or --prompt-file name or file is invalid, or the first request cannot fit the context window; 3 the reply was cut by the output limit; 4 stopped by a budget (steps, repeated calls, no progress) before finishing, even if a report was delivered after the stop; 5 ended without a valid report (only with --report-schema); 6 a check (contract or gate) was broken when the run ended; 7 the same answer kept repeating, 8 the work needs more context than the window holds; 9 stopped at the time limit (max_run_seconds), not timeout(1)'s 124 — the session end row and the report still exist; 130 interrupted, 143 interrupted by SIGTERM
     \\ repl Interactive REPL
     \\ sessions List past sessions
     \\ acp Serve the Agent Client Protocol (ACP v1) over stdin/stdout, e.g. for Zed: {"agent_servers": {"kabli": {"command": "kabli", "args": ["acp"]}}}. Policy is repl-class: shell asks via the editor's permission UI (--yolo auto-allows), file tools gate by the repl triad (matched rules decide; unmatched ask unless --yolo), stdout is protocol-only. A client may narrow the mode but not raise it past the startup default: enabling yolo at runtime needs --acp-allow-escalation, and a raise is logged
@@ -66,6 +66,8 @@ pub const HELP_LONG = (
     \\ auto-continuations allowed per turn when a reply hits the output limit
     \\ --max-steps <MAX_STEPS>
     \\ tool-calling steps allowed per turn
+    \\ --max-run-seconds <MAX_RUN_SECONDS>
+    \\ total time limit for the run's model work, seconds; 0 = off (default). Active time, not wall-clock (host sleep is not counted); startup and --resume replay are not counted. The last part of the limit is reserved for the final report. Stop = timeout, exit 9
     \\ -h, --help
     \\ Print help
     \\ -V, --version
@@ -344,7 +346,7 @@ pub const HELP_BARE = (
     \\Usage: kabli [OPTIONS] [COMMAND]
     \\
     \\Commands:
-    \\ exec One-shot non-interactive task (approvals auto-deny; use --yolo to allow; the file tools read_file, write_file, apply_patch, grep and read_skill need matching [[policy.tool_rules]] or --yolo --allow-unmatched — reading is gated as much as writing). The task is the PROMPT argument, or --prompt-file (`-` reads stdin). Exit status: 0 the model finished; 1 the run failed, or the config file could not be loaded; 2 a --tool, --skill, --mcp, --tools, --instructions or --prompt-file name or file is invalid, or the first request cannot fit the context window; 3 the reply was cut by the output limit; 4 stopped by a budget (steps, repeated calls, no progress) before finishing, even if a report was delivered after the stop; 5 ended without a valid report (only with --report-schema); 6 a check (contract or gate) was broken when the run ended; 7 the same answer kept repeating, 8 the work needs more context than the window holds; 130 interrupted, 143 interrupted by SIGTERM
+    \\ exec One-shot non-interactive task (approvals auto-deny; use --yolo to allow; the file tools read_file, write_file, apply_patch, grep and read_skill need matching [[policy.tool_rules]] or --yolo --allow-unmatched — reading is gated as much as writing). The task is the PROMPT argument, or --prompt-file (`-` reads stdin). Exit status: 0 the model finished; 1 the run failed, or the config file could not be loaded; 2 a --tool, --skill, --mcp, --tools, --instructions or --prompt-file name or file is invalid, or the first request cannot fit the context window; 3 the reply was cut by the output limit; 4 stopped by a budget (steps, repeated calls, no progress) before finishing, even if a report was delivered after the stop; 5 ended without a valid report (only with --report-schema); 6 a check (contract or gate) was broken when the run ended; 7 the same answer kept repeating, 8 the work needs more context than the window holds; 9 stopped at the time limit (max_run_seconds), not timeout(1)'s 124 — the session end row and the report still exist; 130 interrupted, 143 interrupted by SIGTERM
     \\ repl Interactive REPL
     \\ sessions List past sessions
     \\ acp Serve the Agent Client Protocol (ACP v1) over stdin/stdout, e.g. for Zed: {"agent_servers": {"kabli": {"command": "kabli", "args": ["acp"]}}}. Policy is repl-class: shell asks via the editor's permission UI (--yolo auto-allows), file tools gate by the repl triad (matched rules decide; unmatched ask unless --yolo), stdout is protocol-only. A client may narrow the mode but not raise it past the startup default: enabling yolo at runtime needs --acp-allow-escalation, and a raise is logged
@@ -413,6 +415,8 @@ pub const HELP_BARE = (
     \\
     \\ --max-steps <MAX_STEPS>
     \\ tool-calling steps allowed per turn
+    \\ --max-run-seconds <MAX_RUN_SECONDS>
+    \\ total time limit for the run's model work, seconds; 0 = off (default). Active time, not wall-clock (host sleep is not counted); startup and --resume replay are not counted. The last part of the limit is reserved for the final report. Stop = timeout, exit 9
     \\
     \\ -h, --help
     \\ Print help
@@ -733,7 +737,7 @@ pub const HELP_BARE = (
 );
 
 pub const HELP_EXEC =
-    \\One-shot non-interactive task (approvals auto-deny; use --yolo to allow; the file tools read_file, write_file, apply_patch, grep and read_skill need matching [[policy.tool_rules]] or --yolo --allow-unmatched — reading is gated as much as writing). The task is the PROMPT argument, or --prompt-file (`-` reads stdin). Exit status: 0 the model finished; 1 the run failed, or the config file could not be loaded; 2 a --tool, --skill, --mcp, --tools, --instructions or --prompt-file name or file is invalid, or the first request cannot fit the context window; 3 the reply was cut by the output limit; 4 stopped by a budget (steps, repeated calls, no progress) before finishing, even if a report was delivered after the stop; 5 ended without a valid report (only with --report-schema); 6 a check (contract or gate) was broken when the run ended; 7 the same answer kept repeating, 8 the work needs more context than the window holds; 130 interrupted, 143 interrupted by SIGTERM
+    \\One-shot non-interactive task (approvals auto-deny; use --yolo to allow; the file tools read_file, write_file, apply_patch, grep and read_skill need matching [[policy.tool_rules]] or --yolo --allow-unmatched — reading is gated as much as writing). The task is the PROMPT argument, or --prompt-file (`-` reads stdin). Exit status: 0 the model finished; 1 the run failed, or the config file could not be loaded; 2 a --tool, --skill, --mcp, --tools, --instructions or --prompt-file name or file is invalid, or the first request cannot fit the context window; 3 the reply was cut by the output limit; 4 stopped by a budget (steps, repeated calls, no progress) before finishing, even if a report was delivered after the stop; 5 ended without a valid report (only with --report-schema); 6 a check (contract or gate) was broken when the run ended; 7 the same answer kept repeating, 8 the work needs more context than the window holds; 9 stopped at the time limit (max_run_seconds), not timeout(1)'s 124 — the session end row and the report still exist; 130 interrupted, 143 interrupted by SIGTERM
     \\
     \\Usage: exec [OPTIONS] [PROMPT]
     \\
@@ -816,7 +820,7 @@ pub const HELP_ACP =
 ;
 
 pub const XHELP_EXEC =
-    \\One-shot non-interactive task (approvals auto-deny; use --yolo to allow; the file tools read_file, write_file, apply_patch, grep and read_skill need matching [[policy.tool_rules]] or --yolo --allow-unmatched — reading is gated as much as writing). The task is the PROMPT argument, or --prompt-file (`-` reads stdin). Exit status: 0 the model finished; 1 the run failed, or the config file could not be loaded; 2 a --tool, --skill, --mcp, --tools, --instructions or --prompt-file name or file is invalid, or the first request cannot fit the context window; 3 the reply was cut by the output limit; 4 stopped by a budget (steps, repeated calls, no progress) before finishing, even if a report was delivered after the stop; 5 ended without a valid report (only with --report-schema); 6 a check (contract or gate) was broken when the run ended; 7 the same answer kept repeating, 8 the work needs more context than the window holds; 130 interrupted, 143 interrupted by SIGTERM
+    \\One-shot non-interactive task (approvals auto-deny; use --yolo to allow; the file tools read_file, write_file, apply_patch, grep and read_skill need matching [[policy.tool_rules]] or --yolo --allow-unmatched — reading is gated as much as writing). The task is the PROMPT argument, or --prompt-file (`-` reads stdin). Exit status: 0 the model finished; 1 the run failed, or the config file could not be loaded; 2 a --tool, --skill, --mcp, --tools, --instructions or --prompt-file name or file is invalid, or the first request cannot fit the context window; 3 the reply was cut by the output limit; 4 stopped by a budget (steps, repeated calls, no progress) before finishing, even if a report was delivered after the stop; 5 ended without a valid report (only with --report-schema); 6 a check (contract or gate) was broken when the run ended; 7 the same answer kept repeating, 8 the work needs more context than the window holds; 9 stopped at the time limit (max_run_seconds), not timeout(1)'s 124 — the session end row and the report still exist; 130 interrupted, 143 interrupted by SIGTERM
     \\
     \\Usage: kabli exec [OPTIONS] [PROMPT]
     \\
@@ -884,6 +888,8 @@ pub const XHELP_EXEC =
     \\ auto-continuations allowed per turn when a reply hits the output limit
     \\ --max-steps <MAX_STEPS>
     \\ tool-calling steps allowed per turn
+    \\ --max-run-seconds <MAX_RUN_SECONDS>
+    \\ total time limit for the run's model work, seconds; 0 = off (default). Active time, not wall-clock (host sleep is not counted); startup and --resume replay are not counted. The last part of the limit is reserved for the final report. Stop = timeout, exit 9
     \\ -h, --help
     \\ Print help
 ;
@@ -948,6 +954,8 @@ pub const XHELP_REPL =
     \\ auto-continuations allowed per turn when a reply hits the output limit
     \\ --max-steps <MAX_STEPS>
     \\ tool-calling steps allowed per turn
+    \\ --max-run-seconds <MAX_RUN_SECONDS>
+    \\ total time limit for the run's model work, seconds; 0 = off (default). Active time, not wall-clock (host sleep is not counted); startup and --resume replay are not counted. The last part of the limit is reserved for the final report. Stop = timeout, exit 9
     \\ -h, --help
     \\ Print help
 ;
@@ -1002,6 +1010,8 @@ pub const XHELP_SESSIONS =
     \\ auto-continuations allowed per turn when a reply hits the output limit
     \\ --max-steps <MAX_STEPS>
     \\ tool-calling steps allowed per turn
+    \\ --max-run-seconds <MAX_RUN_SECONDS>
+    \\ total time limit for the run's model work, seconds; 0 = off (default). Active time, not wall-clock (host sleep is not counted); startup and --resume replay are not counted. The last part of the limit is reserved for the final report. Stop = timeout, exit 9
     \\ -h, --help
     \\ Print help
 ;
@@ -1064,6 +1074,8 @@ pub const XHELP_ACP =
     \\ auto-continuations allowed per turn when a reply hits the output limit
     \\ --max-steps <MAX_STEPS>
     \\ tool-calling steps allowed per turn
+    \\ --max-run-seconds <MAX_RUN_SECONDS>
+    \\ total time limit for the run's model work, seconds; 0 = off (default). Active time, not wall-clock (host sleep is not counted); startup and --resume replay are not counted. The last part of the limit is reserved for the final report. Stop = timeout, exit 9
     \\ -h, --help
     \\ Print help
 ;
@@ -1222,6 +1234,7 @@ pub const FLAGS = [_]Flag{
     .{ .name = "max-tokens", .usage = "--max-tokens <MAX_TOKENS>", .meta = "MAX_TOKENS" },
     .{ .name = "max-continuations", .usage = "--max-continuations <MAX_CONTINUATIONS>", .meta = "MAX_CONTINUATIONS" },
     .{ .name = "max-steps", .usage = "--max-steps <MAX_STEPS>", .meta = "MAX_STEPS" },
+    .{ .name = "max-run-seconds", .usage = "--max-run-seconds <MAX_RUN_SECONDS>", .meta = "MAX_RUN_SECONDS" },
     .{ .name = "shell-bin", .usage = "--shell-bin <SHELL_BIN>", .meta = "SHELL_BIN" },
     .{ .name = "shell-default-timeout-s", .usage = "--shell-default-timeout-s <SHELL_DEFAULT_TIMEOUT_S>", .meta = "SHELL_DEFAULT_TIMEOUT_S" },
     .{ .name = "shell-max-timeout-s", .usage = "--shell-max-timeout-s <SHELL_MAX_TIMEOUT_S>", .meta = "SHELL_MAX_TIMEOUT_S" },

@@ -148,7 +148,8 @@ pub const acp = @import("acp.zig");
 /// 3 cut by output limit, 4 budget stop, 5 ended without a
 /// valid report, 6 a check broken at the end, 7 the same answer kept
 /// repeating, 8 the work needs more context than the window holds,
-/// 130 interrupted, 143 interrupted by SIGTERM (the flushed exit).
+/// 9 stopped at the time limit (max_run_seconds), 130 interrupted,
+/// 143 interrupted by SIGTERM (the flushed exit).
 pub fn execOutcome(stop: agent.Stop, term_seen: bool) struct { code: i32, label: []const u8 } {
     return switch (stop) {
         .end_turn => .{ .code = 0, .label = "finished" },
@@ -157,6 +158,10 @@ pub fn execOutcome(stop: agent.Stop, term_seen: bool) struct { code: i32, label:
         .repeat_loop => .{ .code = 4, .label = "stopped: the same calls kept repeating" },
         .no_progress => .{ .code = 4, .label = "stopped: tool calls with no progress" },
         .stream_loop => .{ .code = 7, .label = "stopped: the same answer kept repeating" },
+        // a distinct code from 4: a coordinator must tell "ran out of time"
+        // from "ran out of steps". Not timeout(1)'s 124 — this is a clean
+        // stop with a session end row and (if it arrived) a report.
+        .timeout => .{ .code = 9, .label = "stopped at the time limit" },
         // SIGTERM asks for the flushed exit — 143, the shell's
         // 128+SIGTERM; Ctrl-C keeps 130
         .cancelled => .{ .code = if (term_seen) 143 else 130, .label = "cancelled" },
@@ -166,6 +171,14 @@ pub fn execOutcome(stop: agent.Stop, term_seen: bool) struct { code: i32, label:
         .checks_failed => .{ .code = 6, .label = "a check was broken when the run ended" },
         .context_exhausted => .{ .code = 8, .label = "stopped: the work needs more context than the window holds — split it or narrow it, and redefine the task" },
     };
+}
+
+/// "delivered" | "missing" when the run expected a report (a schema was
+/// set), null otherwise. Written into the session's `end` event so a
+/// coordinator reading only the file knows whether a report arrived.
+pub fn reportPresence(eng: *const engine.Engine) ?[]const u8 {
+    if (eng.ctx.report == null) return null;
+    return if (eng.ctx.reported != null) "delivered" else "missing";
 }
 
 /// the end-of-run POST error line. A non-2xx answer stores its status and
@@ -454,6 +467,12 @@ test "exec_outcome maps every stop to its code and label" {
     try testing.expectEqualStrings("stopped: tool calls with no progress", execOutcome(.no_progress, false).label);
     try testing.expectEqual(@as(i32, 7), execOutcome(.stream_loop, false).code);
     try testing.expectEqualStrings("stopped: the same answer kept repeating", execOutcome(.stream_loop, false).label);
+    // a time limit is its own code, not the budget family (4) and not
+    // timeout(1)'s 124: a coordinator tells "ran out of time" from "ran
+    // out of steps"
+    try testing.expectEqual(@as(i32, 9), execOutcome(.timeout, false).code);
+    try testing.expectEqualStrings("stopped at the time limit", execOutcome(.timeout, false).label);
+    try testing.expectEqualStrings("timeout", agent.Stop.timeout.name());
     try testing.expectEqual(@as(i32, 130), execOutcome(.cancelled, false).code);
     try testing.expectEqualStrings("cancelled", execOutcome(.cancelled, false).label);
     // a SIGTERM-cancelled run exits 143, a Ctrl-C stays 130
@@ -538,6 +557,7 @@ pub const Cli = struct {
     max_tokens: ?u64 = null,
     max_continuations: ?u64 = null,
     max_steps: ?u64 = null,
+    max_run_seconds: ?u64 = null,
     // tuning keys, all reachable from the flag layer (the test
     // every_tuning_key_has_a_flag guards the set):
     shell_bin: ?[]const u8 = null,
@@ -694,7 +714,7 @@ const TUNING_FLAGS = [_]TuningFlag{
 };
 
 fn setGlobalNum(cli: *Cli, key: []const u8, v: u64) void {
-    if (std.mem.eql(u8, key, "context_window")) cli.context_window = v else if (std.mem.eql(u8, key, "max_tokens")) cli.max_tokens = v else if (std.mem.eql(u8, key, "max_continuations")) cli.max_continuations = v else if (std.mem.eql(u8, key, "max_steps")) cli.max_steps = v;
+    if (std.mem.eql(u8, key, "context_window")) cli.context_window = v else if (std.mem.eql(u8, key, "max_tokens")) cli.max_tokens = v else if (std.mem.eql(u8, key, "max_continuations")) cli.max_continuations = v else if (std.mem.eql(u8, key, "max_steps")) cli.max_steps = v else if (std.mem.eql(u8, key, "max_run_seconds")) cli.max_run_seconds = v;
 }
 fn setTunedNum(cli: *Cli, key: []const u8, v: u64) void {
     if (std.mem.eql(u8, key, "shell_default_timeout_s")) cli.shell_default_timeout_s = v else if (std.mem.eql(u8, key, "shell_max_timeout_s")) cli.shell_max_timeout_s = v else if (std.mem.eql(u8, key, "read_max_lines")) cli.read_max_lines = v else if (std.mem.eql(u8, key, "grep_max_matches")) cli.grep_max_matches = v else if (std.mem.eql(u8, key, "grep_max_line_chars")) cli.grep_max_line_chars = v else if (std.mem.eql(u8, key, "grep_max_dirs")) cli.grep_max_dirs = v else if (std.mem.eql(u8, key, "grep_max_files")) cli.grep_max_files = v else if (std.mem.eql(u8, key, "skill_max_chars")) cli.skill_max_chars = v else if (std.mem.eql(u8, key, "result_max_chars")) cli.result_max_chars = v else if (std.mem.eql(u8, key, "read_max_bytes")) cli.read_max_bytes = v else if (std.mem.eql(u8, key, "read_max_file_bytes")) cli.read_max_file_bytes = v else if (std.mem.eql(u8, key, "shell_inflight_chars")) cli.shell_inflight_chars = v else if (std.mem.eql(u8, key, "shell_inflight_keep")) cli.shell_inflight_keep = v else if (std.mem.eql(u8, key, "acp_max_frame_bytes")) cli.acp_max_frame_bytes = v else if (std.mem.eql(u8, key, "acp_replay_max_chars")) cli.acp_replay_max_chars = v else if (std.mem.eql(u8, key, "post_timeout_s")) cli.post_timeout_s = v else if (std.mem.eql(u8, key, "stall_timeout_s")) cli.stall_timeout_s = v else if (std.mem.eql(u8, key, "post_json_timeout_s")) cli.post_json_timeout_s = v else if (std.mem.eql(u8, key, "chat_retries")) cli.chat_retries = v else if (std.mem.eql(u8, key, "chat_retry_budget_s")) cli.chat_retry_budget_s = v else if (std.mem.eql(u8, key, "retry_backoff_s")) cli.retry_backoff_s = v else if (std.mem.eql(u8, key, "retry_max_wait_s")) cli.retry_max_wait_s = v else if (std.mem.eql(u8, key, "compact_pct")) cli.compact_pct = v else if (std.mem.eql(u8, key, "compact_headroom")) cli.compact_headroom = v else if (std.mem.eql(u8, key, "compact_floor")) cli.compact_floor = v else if (std.mem.eql(u8, key, "compact_keep_pct")) cli.compact_keep_pct = v else if (std.mem.eql(u8, key, "compact_replay_max_bytes")) cli.compact_replay_max_bytes = v else if (std.mem.eql(u8, key, "compact_soft_pct")) cli.compact_soft_pct = v else if (std.mem.eql(u8, key, "compact_min_fold_pct")) cli.compact_min_fold_pct = v else if (std.mem.eql(u8, key, "compact_summary_budget_pct")) cli.compact_summary_budget_pct = v else if (std.mem.eql(u8, key, "spill_max_bytes")) cli.spill_max_bytes = v else if (std.mem.eql(u8, key, "prompt_budget_bytes")) cli.prompt_budget_bytes = v else if (std.mem.eql(u8, key, "repeat_call_limit")) cli.repeat_call_limit = v else if (std.mem.eql(u8, key, "repeat_stop_after")) cli.repeat_stop_after = v else if (std.mem.eql(u8, key, "no_progress_warn_steps")) cli.no_progress_warn_steps = v else if (std.mem.eql(u8, key, "shell_repeat_limit")) cli.shell_repeat_limit = v else if (std.mem.eql(u8, key, "repeat_exec_limit")) cli.repeat_exec_limit = v else if (std.mem.eql(u8, key, "verify_fail_warn")) cli.verify_fail_warn = v else if (std.mem.eql(u8, key, "verify_fail_stop")) cli.verify_fail_stop = v else if (std.mem.eql(u8, key, "repeat_error_stop")) cli.repeat_error_stop = v else if (std.mem.eql(u8, key, "repeat_run_limit")) cli.repeat_run_limit = v else if (std.mem.eql(u8, key, "stream_loop_run_strikes")) cli.stream_loop_run_strikes = v else if (std.mem.eql(u8, key, "parallel_max")) cli.parallel_max = v else if (std.mem.eql(u8, key, "parallel_jooksupoiss_max")) cli.parallel_jooksupoiss_max = v;
@@ -703,7 +723,7 @@ fn setTunedText(cli: *Cli, key: []const u8, v: []const u8) void {
     if (std.mem.eql(u8, key, "shell_bin")) cli.shell_bin = v else if (std.mem.eql(u8, key, "session_header_name")) cli.session_header_name = v;
 }
 
-const USAGE = "usage: kabli [--config F] [--tools L] [--tool F]... [--skill F]... [--mcp N]... [--print-config] [--how-to PROBE] [--stacktrace] [--dump-wire] [--instructions F] [--report-schema F] [--check-file F]... [--session-dir D] [--model M] [--base-url U] [--api-key-env N] [--api-key-file F] [--temperature T] [--context-window N] [--max-tokens N] [--max-continuations N] [--max-steps N] [--shell-open|--shell-gated] [tuning flags] <exec|repl|sessions|acp|help>...";
+const USAGE = "usage: kabli [--config F] [--tools L] [--tool F]... [--skill F]... [--mcp N]... [--print-config] [--how-to PROBE] [--stacktrace] [--dump-wire] [--instructions F] [--report-schema F] [--check-file F]... [--session-dir D] [--model M] [--base-url U] [--api-key-env N] [--api-key-file F] [--temperature T] [--context-window N] [--max-tokens N] [--max-continuations N] [--max-steps N] [--max-run-seconds N] [--shell-open|--shell-gated] [tuning flags] <exec|repl|sessions|acp|help>...";
 
 fn parseU64(s: []const u8) ?u64 {
     const t = std.mem.trim(u8, s, " \t");
@@ -969,6 +989,13 @@ pub fn parseArgs(a: Allocator, argv: []const []const u8) Allocator.Error!Parse {
                 ival = argv[i];
             }
             cli.max_steps = parseU64(ival.?) orelse return .{ .err = try a.print("invalid value '{s}' for '--max-steps'", .{ival.?}) };
+        } else if (std.mem.eql(u8, name, "max-run-seconds")) {
+            if (ival == null) {
+                i += 1;
+                if (i >= argv.len) return .{ .err = try opt_needs(a, "max-run-seconds") };
+                ival = argv[i];
+            }
+            cli.max_run_seconds = parseU64(ival.?) orelse return .{ .err = try a.print("invalid value '{s}' for '--max-run-seconds'", .{ival.?}) };
         } else if (std.mem.eql(u8, name, "yolo")) {
             cli.yolo = true;
         } else if (std.mem.eql(u8, name, "shell-open")) {
@@ -1201,10 +1228,11 @@ pub fn applyFlagOverrides(a: Allocator, cfg: *config.Config, cli: Cli) Allocator
         .{ .key = "max_tokens", .v = cli.max_tokens },
         .{ .key = "max_continuations", .v = cli.max_continuations },
         .{ .key = "max_steps", .v = cli.max_steps },
+        .{ .key = "max_run_seconds", .v = cli.max_run_seconds },
     };
     for (nums) |n| {
         if (n.v) |v| {
-            if (std.mem.eql(u8, n.key, "context_window")) cfg.context_window = v else if (std.mem.eql(u8, n.key, "max_tokens")) cfg.max_tokens = v else if (std.mem.eql(u8, n.key, "max_continuations")) cfg.max_continuations = v else if (std.mem.eql(u8, n.key, "max_steps")) cfg.max_steps = v;
+            if (std.mem.eql(u8, n.key, "context_window")) cfg.context_window = v else if (std.mem.eql(u8, n.key, "max_tokens")) cfg.max_tokens = v else if (std.mem.eql(u8, n.key, "max_continuations")) cfg.max_continuations = v else if (std.mem.eql(u8, n.key, "max_steps")) cfg.max_steps = v else if (std.mem.eql(u8, n.key, "max_run_seconds")) cfg.max_run_seconds = v;
             try cfg.sources.setFlag(a, n.key);
         }
     }
@@ -1665,6 +1693,7 @@ pub fn longHelp(a: Allocator) Allocator.Error![]const u8 {
         \\ --max-tokens <n> output budget (KABLI_MAX_TOKENS)
         \\ --max-continuations <n> auto-continue budget (KABLI_MAX_CONTINUATIONS)
         \\ --max-steps <n> tool-step budget (KABLI_MAX_STEPS)
+        \\ --max-run-seconds <n> run time limit (KABLI_MAX_RUN_SECONDS; 0 = off)
         \\
         \\Tuning keys (a flag REPLACES lower layers; every key of [tuning], see --print-config for all 66 keys):
     );
@@ -2345,11 +2374,11 @@ fn uiCapped(ctx: ?*anyopaque, id: []const u8, name: []const u8, ok: bool, raw_le
 /// collection flags); compact-* and header flags are top-only.
 fn execGlobalFlag(name: []const u8) bool {
     const ok = [_][]const u8{
-        "model",         "base-url",       "api-key-env", "api-key-file",
-        "temperature",   "context-window", "max-tokens",  "max-continuations",
-        "max-steps",     "session-dir",    "tools",       "tool",
-        "skill",         "mcp",            "check-file",  "instructions",
-        "report-schema", "stacktrace",
+        "model",        "base-url",        "api-key-env", "api-key-file",
+        "temperature",  "context-window",  "max-tokens",  "max-continuations",
+        "max-steps",    "max-run-seconds", "session-dir", "tools",
+        "tool",         "skill",           "mcp",         "check-file",
+        "instructions", "report-schema",   "stacktrace",
     };
     for (ok) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
@@ -3202,7 +3231,7 @@ fn runExec(
         // `.cancelled` Stop inside turn, but a transport-layer
         // `error.Cancelled` (e.g. the timeout bailout) can reach here with
         // the flag clear, and must still emit the cancelled end row below.
-        if (e != error.Cancelled) roll.noteEnd(io, "error", 1);
+        if (e != error.Cancelled) roll.noteEnd(io, "error", 1, reportPresence(eng));
         printTotals(eng, http);
         if (http.last_transport_chain_block) |ch| {
             eprint("Error: {s}\n", .{ch});
@@ -3211,7 +3240,7 @@ fn runExec(
             sh.reset(io);
             // a TERM-driven abort exits 143, a Ctrl-C 130 — one end
             // row either way
-            roll.noteEnd(io, "cancelled", if (g_term_seen.load(.monotonic)) 143 else 130);
+            roll.noteEnd(io, "cancelled", if (g_term_seen.load(.monotonic)) 143 else 130, reportPresence(eng));
             printTotals(eng, http);
             eprint("[session {s}]\n", .{roll.id});
             return @intCast(execOutcome(.cancelled, g_term_seen.load(.monotonic)).code);
@@ -3232,7 +3261,7 @@ fn runExec(
         eprint("\n [interrupted — shell reset]\n", .{});
         sh.reset(io);
     } else if (code.code != 0) eprint("exec: not finished — {s} (exit {d})\n", .{ code.label, code.code });
-    roll.noteEnd(io, stop.name(), code.code);
+    roll.noteEnd(io, stop.name(), code.code, reportPresence(eng));
     printTotals(eng, http);
     eprint("[session {s}]\n", .{roll.id});
 

@@ -229,6 +229,77 @@ pub const Tool = struct {
     }
 };
 
+/// TimeBudget — the run's optional wall-clock ceiling (max_run_seconds).
+/// All-zero = off. Timestamps are `.awake` monotonic nanoseconds, so the
+/// clock excludes host sleep: the limit measures active time. The reserve
+/// for the final report is derived from the limit, not configured:
+///   reserve = clamp(L/5, 1, 30)  seconds  (the report request's window)
+///   work_deadline = start + (L - reserve)  — the loop stops here
+///   warn          = start + L*0.8          — soft note, only if L >= 30
+pub const TimeBudget = struct {
+    deadline_ns: u64 = 0,
+    work_deadline_ns: u64 = 0,
+    warn_ns: u64 = 0,
+    /// derived reserve in seconds (the report request's timeout)
+    reserve_s: u64 = 0,
+    /// the defined limit in seconds (for event rows and messages)
+    limit_s: u64 = 0,
+
+    pub fn isOn(self: TimeBudget) bool {
+        return self.deadline_ns != 0;
+    }
+
+    /// Build a budget starting at `now_ns` with a limit of `limit_s` seconds.
+    /// Zero limit -> an all-zero (off) budget.
+    pub fn start(now_ns: u64, limit_s: u64) TimeBudget {
+        if (limit_s == 0) return .{};
+        const L_ns: u64 = limit_s *| std.time.ns_per_s;
+        const reserve: u64 = std.math.clamp(limit_s / 5, 1, 30);
+        return .{
+            .deadline_ns = now_ns +| L_ns,
+            .work_deadline_ns = now_ns +| (L_ns -| reserve * std.time.ns_per_s),
+            .warn_ns = if (limit_s >= 30) now_ns +| (L_ns / 5) * 4 else 0,
+            .reserve_s = reserve,
+            .limit_s = limit_s,
+        };
+    }
+
+    /// remaining time to a timestamp, clamped at 0
+    pub fn leftNs(_: TimeBudget, target: u64, now_ns: u64) u64 {
+        return if (target > now_ns) target - now_ns else 0;
+    }
+
+    /// seconds left until the total deadline (rounded up, at least 1 if any
+    /// time remains; 0 when expired)
+    pub fn leftSeconds(self: TimeBudget, now_ns: u64) u64 {
+        const ns = self.leftNs(self.deadline_ns, now_ns);
+        if (ns == 0) return 0;
+        return @max(1, @divTrunc(ns + std.time.ns_per_s - 1, std.time.ns_per_s));
+    }
+
+    /// seconds left until the work deadline (rounded up; 0 when the work
+    /// deadline has passed)
+    pub fn workLeftSeconds(self: TimeBudget, now_ns: u64) u64 {
+        const ns = self.leftNs(self.work_deadline_ns, now_ns);
+        if (ns == 0) return 0;
+        return @max(1, @divTrunc(ns + std.time.ns_per_s - 1, std.time.ns_per_s));
+    }
+
+    pub fn workExpired(self: TimeBudget, now_ns: u64) bool {
+        return self.deadline_ns != 0 and now_ns >= self.work_deadline_ns;
+    }
+
+    pub fn hardExpired(self: TimeBudget, now_ns: u64) bool {
+        return self.deadline_ns != 0 and now_ns >= self.deadline_ns;
+    }
+
+    /// true when the soft note should fire at `now_ns` (only if a warn point
+    /// exists and it has passed)
+    pub fn warnDue(self: TimeBudget, now_ns: u64) bool {
+        return self.warn_ns != 0 and now_ns >= self.warn_ns;
+    }
+};
+
 // Budget accounting — turn: conts/steps charged on every continue ("an uncharged continue is an unbounded billing loop",) ----
 
 pub const Budget = struct {
@@ -330,6 +401,10 @@ pub const Stop = enum {
     /// the work needs more context than the window holds; folding cannot
     /// rescue it, so the operator must split or narrow the task
     context_exhausted,
+    /// the run hit its time limit (max_run_seconds). A clean stop: the loop
+    /// ended on purpose, the session file is valid, and the report was
+    /// requested in the reserve. Exit code 9 (main.execOutcome).
+    timeout,
 
     /// stable name, as written in the session log's `end` event.
     pub fn name(self: Stop) []const u8 {
@@ -346,6 +421,7 @@ pub const Stop = enum {
             .empty_reply => "empty_reply",
             .checks_failed => "checks_failed",
             .context_exhausted => "context_exhausted",
+            .timeout => "timeout",
         };
     }
 };
@@ -431,6 +507,14 @@ pub const Engine = struct {
     /// display gate for streamed reasoning (ACP session knob)
     show_thinking: bool = false,
     budget: Budget = .{ .max_steps = 0, .max_cont = 0, .max_tokens = 0 },
+    /// Run time budget, set by the caller (main/ACP) just before runTurn.
+    /// All-zero = no limit. All three are `.awake` monotonic timestamps in
+    /// nanoseconds: the clock pauses while the host sleeps, so the limit
+    /// measures active time, not wall-clock.
+    ///   deadline_ns    the total limit L (now + L*1e9)
+    ///   work_deadline_ns  L - reserve: the loop stops here
+    ///   warn_ns       L * 0.8: the soft note fires once here (only L >= 30s)
+    time_budget: TimeBudget = .{},
     /// per-run tool context, one slot per tool family: the tool modules own
     /// the concrete type and cast (engine cannot import them: the import
     /// direction is tools → engine, cycle guard). main builds them per run.
@@ -505,6 +589,16 @@ pub const Engine = struct {
     }
     pub fn maxSteps(self: *const Engine) u64 {
         return self.budget.max_steps;
+    }
+
+    /// Seconds left until the run's hard deadline (`.awake` monotonic; host
+    /// sleep excluded), or null when no time budget is armed. 0 when expired.
+    /// A tool whose work could outlive the run clamps its own timeout to
+    /// this. `now_ns` is the current `.awake` timestamp in ns.
+    pub fn timeLeftSeconds(self: *const Engine, now_ns: u64) ?u64 {
+        const tb = self.time_budget;
+        if (!tb.isOn()) return null;
+        return tb.leftSeconds(now_ns);
     }
 
     /// Test-only shape: callers that run turns must bind their own storage
@@ -972,6 +1066,43 @@ pub fn parseApproval(s: []const u8) ?Approval {
 // Tests — ported pure tests (budget accounting, dispatch decisions) ----
 
 const testing = std.testing;
+
+test "TimeBudget: zero limit is off; the reserve is derived and never adds to the limit" {
+    try testing.expect(!TimeBudget.start(1000, 0).isOn());
+    const S = std.time.ns_per_s;
+    // L=600: reserve = 600/5 = 120 -> clamped to 30; work deadline at 570 s
+    const b600 = TimeBudget.start(1000 * S, 600);
+    try testing.expect(b600.isOn());
+    try testing.expectEqual(@as(u64, 30), b600.reserve_s);
+    try testing.expectEqual(@as(u64, 1000 * S + 570 * S), b600.work_deadline_ns);
+    try testing.expectEqual(@as(u64, 1000 * S + 600 * S), b600.deadline_ns);
+    // warn at 80%: 480 s past start
+    try testing.expectEqual(@as(u64, 1000 * S + 480 * S), b600.warn_ns);
+    // L=60: reserve = 12; warn at 48 s
+    const b60 = TimeBudget.start(0, 60);
+    try testing.expectEqual(@as(u64, 12), b60.reserve_s);
+    try testing.expectEqual(@as(u64, 48 * S), b60.work_deadline_ns);
+    try testing.expectEqual(@as(u64, 48 * S), b60.warn_ns);
+    // L=10: reserve = min(2,30) = 2; no warn point under 30 s
+    const b10 = TimeBudget.start(0, 10);
+    try testing.expectEqual(@as(u64, 2), b10.reserve_s);
+    try testing.expectEqual(@as(u64, 8 * S), b10.work_deadline_ns);
+    try testing.expectEqual(@as(u64, 0), b10.warn_ns);
+    // L=4: reserve = clamp(0,1,30) = 1
+    const b4 = TimeBudget.start(0, 4);
+    try testing.expectEqual(@as(u64, 1), b4.reserve_s);
+    try testing.expectEqual(@as(u64, 3 * S), b4.work_deadline_ns);
+    // expired states
+    try testing.expect(!b10.workExpired(7 * S));
+    try testing.expect(b10.workExpired(8 * S));
+    try testing.expect(!b10.hardExpired(9 * S));
+    try testing.expect(b10.hardExpired(10 * S));
+    // seconds left round up; 0 when expired
+    try testing.expectEqual(@as(u64, 2), b10.leftSeconds(8 * S + 1));
+    try testing.expectEqual(@as(u64, 0), b10.leftSeconds(11 * S));
+    try testing.expectEqual(@as(u64, 1), b10.workLeftSeconds(7 * S + 1));
+    try testing.expectEqual(@as(u64, 0), b10.workLeftSeconds(8 * S));
+}
 
 test "budget charges steps and stops at the limit" {
     var b = Budget{ .max_steps = 3, .max_cont = 2, .max_tokens = 100 };

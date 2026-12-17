@@ -783,6 +783,9 @@ pub const ChecksState = struct {
     /// something may have changed since the gates last ran (true until they
     /// have run once)
     dirty: bool = true,
+    /// the run stopped on a limit (time budget) before the gate could run:
+    /// the detail JSON says so, so "no results" is not read as "passed"
+    skipped: bool = false,
 
     pub fn deinit(self: *ChecksState, a: Allocator) void {
         self.baseline.deinit(a);
@@ -845,6 +848,9 @@ pub const ChecksState = struct {
         var root = try std.json.ObjectMap.init(a, &.{}, &.{});
         try root.put(a, "results", .{ .array = list });
         try root.put(a, "baseline", .{ .object = base });
+        if (self.skipped) {
+            try root.put(a, "skipped", .{ .string = "the run stopped at its time limit before the gate ran" });
+        }
         return .{ .object = root };
     }
 };

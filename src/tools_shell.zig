@@ -713,7 +713,13 @@ pub const ShellTool = struct {
             }
             break :blk tuning.shell_default_timeout_s;
         } else tuning.shell_default_timeout_s;
-        const timeout = @min(@max(req_to, 1), @max(tuning.shell_max_timeout_s, 1));
+        var timeout = @min(@max(req_to, 1), @max(tuning.shell_max_timeout_s, 1));
+        // a command cannot outlive the run's time limit: clamp its own
+        // timeout to the time left before the hard deadline (the loop stops
+        // at the work deadline right after this returns)
+        if (eng.timeLeftSeconds(@intCast(@max(0, std.Io.Clock.Timestamp.now(eng.io orelse return ToolResult.errResult("shell: io missing"), .awake).raw.nanoseconds)))) |left_s| {
+            timeout = @min(timeout, @max(left_s, 1));
+        }
 
         if (try eng.gateShell(alloc, command)) |blocked| return blocked;
 

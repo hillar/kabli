@@ -154,6 +154,10 @@ pub const StreamPost = struct {
     /// Arm the transport's mid-stream cancel flag for this request (the SSE
     /// reader's stall-slice polls consult it; the sync port polls the socket).
     setCancelFn: *const fn (ptr: *anyopaque, cancel: ?*std.atomic.Value(bool)) void = noSetCancel,
+    /// Arm the transport's hard exchange deadline (`.awake` monotonic ns;
+    /// null = none). The next send clamps its whole-exchange timeout to the
+    /// time left, so a silent connect or write cannot overrun it.
+    setDeadlineFn: *const fn (ptr: *anyopaque, deadline_ns: ?u64) void = noSetDeadline,
     /// Head of the most recent non-2xx answer's body ("" when none). The
     /// turn reads it to tell a context-length 400 from any other failure and
     /// to print the server's own words; the status alone cannot.
@@ -174,6 +178,10 @@ pub const StreamPost = struct {
 
     pub fn setCancel(self: StreamPost, cancel: ?*std.atomic.Value(bool)) void {
         self.setCancelFn(self.ptr, cancel);
+    }
+
+    pub fn setDeadline(self: StreamPost, deadline_ns: ?u64) void {
+        self.setDeadlineFn(self.ptr, deadline_ns);
     }
 
     pub fn postJson(self: StreamPost, a: Allocator, url: []const u8, body: []const u8, arena: Allocator) StreamPostError![]const u8 {
@@ -211,6 +219,8 @@ pub const StreamPost = struct {
     }
 
     fn noSetCancel(_: *anyopaque, _: ?*std.atomic.Value(bool)) void {}
+
+    fn noSetDeadline(_: *anyopaque, _: ?u64) void {}
 
     fn noNoteRequest(_: *anyopaque, _: []const u8, _: usize) void {}
 
@@ -388,7 +398,10 @@ const SseCtx = struct {
                         const n = pollSlice(fd, @min(left, slice));
                         if (n != 0) break; // data, error, or EOF: read it
                         left -= slice;
-                        if (self.overDeadline()) break;
+                        if (self.overDeadline()) {
+                            self.releaseReq();
+                            return error.Transport;
+                        }
                     }
                     if (left <= 0) {
                         if (pollSlice(fd, 0) == 0 and conn_pending == 0) {
@@ -499,6 +512,11 @@ pub const HttpClientPost = struct {
     /// honor a mid-stream SIGINT (drops the read future
     /// at the await point; the sync port polls the socket instead)
     active_cancel: ?*std.atomic.Value(bool) = null,
+    /// The run's hard deadline (`.awake` monotonic ns) for the exchange in
+    /// flight: chatStream arms it per attempt. The exchange timeout is
+    /// clamped to the time left, so connect, write, head and body all stop
+    /// at the deadline. null = no clamp (post_timeout_s alone).
+    active_deadline_ns: ?u64 = null,
 
     /// Resolve an extra trust-root FILE from the environment: SSL_CERT_FILE
     /// wins, then CURL_CA_BUNDLE (the OpenSSL/curl convention). Trimmed; a
@@ -858,7 +876,7 @@ pub const HttpClientPost = struct {
     }
 
     pub fn streamPostIface(self: *HttpClientPost) StreamPost {
-        return .{ .ptr = self, .streamPostFn = streamPostVt, .postJsonFn = postJsonVt, .lastStatusFn = lastStatusVt, .lastRetryAfterFn = lastRetryAfterVt, .setCancelFn = setCancelVt, .lastErrorBodyFn = lastErrorBodyVt, .noteRequestFn = noteRequestVt, .lastBridgeCountFn = lastBridgeCountVt, .lastRequestBodyFn = lastRequestBodyVt };
+        return .{ .ptr = self, .streamPostFn = streamPostVt, .postJsonFn = postJsonVt, .lastStatusFn = lastStatusVt, .lastRetryAfterFn = lastRetryAfterVt, .setCancelFn = setCancelVt, .setDeadlineFn = setDeadlineVt, .lastErrorBodyFn = lastErrorBodyVt, .noteRequestFn = noteRequestVt, .lastBridgeCountFn = lastBridgeCountVt, .lastRequestBodyFn = lastRequestBodyVt };
     }
 
     fn setCancelVt(ptr: *anyopaque, cancel: ?*std.atomic.Value(bool)) void {
@@ -866,16 +884,45 @@ pub const HttpClientPost = struct {
         self.active_cancel = cancel;
     }
 
+    fn setDeadlineVt(ptr: *anyopaque, deadline_ns: ?u64) void {
+        const self: *HttpClientPost = @ptrCast(@alignCast(ptr));
+        self.active_deadline_ns = deadline_ns;
+    }
+
+    /// The exchange timeout for one send: post_timeout_s clamped to the time
+    /// left before the armed run deadline (0 = expired: the caller fails at
+    /// once instead of starting an exchange that cannot finish).
+    fn clampedTimeout(self: *const HttpClientPost, base_s: u64) u64 {
+        const dl = self.active_deadline_ns orelse return base_s;
+        const now: i96 = Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds;
+        if (now >= @as(i96, @intCast(dl))) return 0;
+        const left_ns: u64 = @intCast(@as(i96, @intCast(dl)) - now);
+        const left_s: u64 = @max(1, @divTrunc(left_ns + std.time.ns_per_s - 1, std.time.ns_per_s));
+        return @min(base_s, left_s);
+    }
+
     /// stream_post. Empty key = loopback auto-detect: no
     /// Authorization header at all (some local servers reject junk auth).
     pub fn streamPost(self: *HttpClientPost, a: Allocator, url: []const u8, body: []const u8, arena: Allocator) StreamPostError!ChunkStream {
         _ = self.requests.fetchAdd(1, .monotonic);
+        // the run deadline (when armed) clamps the whole exchange; an
+        // expired deadline fails before any connect
+        if (self.active_deadline_ns != null) {
+            const eff = self.clampedTimeout(self.tuning.post_timeout_s);
+            if (eff == 0) return error.Cancelled;
+            return self.send(a, url, body, arena, eff);
+        }
         return self.send(a, url, body, arena, self.tuning.post_timeout_s);
     }
 
     /// post_json: non-streaming one-shot (compaction).
     pub fn postJson(self: *HttpClientPost, a: Allocator, url: []const u8, body: []const u8, arena: Allocator) StreamPostError![]const u8 {
         _ = self.requests.fetchAdd(1, .monotonic);
+        if (self.active_deadline_ns != null) {
+            const eff = self.clampedTimeout(self.tuning.post_json_timeout_s);
+            if (eff == 0) return error.Cancelled;
+            return self.sendBytes(a, url, body, arena, eff);
+        }
         return self.sendBytes(a, url, body, arena, self.tuning.post_json_timeout_s);
     }
 
@@ -1225,12 +1272,40 @@ pub const HttpClientPost = struct {
         // the same socket option; a partial TLS record at the socket
         // rides the armed window like any other recv.
         if (socketFdOf(&ctx.req)) |fd| {
-            if (!pollReadable(self.io, fd, ctx.stall_ms)) {
+            // the head wait is sliced so the run deadline and the cancel
+            // flag reach a silent head: bounded by min(stall, time left) and
+            // polled in 250 ms steps (a 120 s stall_window alone would let a
+            // 2 s run limit overrun by two minutes)
+            var left_ms: i32 = ctx.stall_ms;
+            if (ctx.total_s > 0) {
+                const now = Io.Clock.Timestamp.now(self.io, .awake);
+                const used_ns: i96 = @intCast(now.raw.nanoseconds - ctx.start.?.raw.nanoseconds);
+                const total_ms: i64 = @intCast(ctx.total_s * std.time.ms_per_s);
+                const used_ms: i64 = @intCast(@divTrunc(used_ns, std.time.ns_per_ms));
+                const rem: i64 = total_ms - used_ms;
+                if (rem <= 0) return error.Transport;
+                left_ms = @min(left_ms, @as(i32, @intCast(@min(rem, std.math.maxInt(i32)))));
+            }
+            const slice: i32 = 250;
+            while (left_ms > 0) {
+                if (cancelled(ctx.cancel)) return error.Cancelled;
+                if (pollReadable(self.io, fd, @min(left_ms, slice))) break;
+                left_ms -= slice;
+            }
+            if (left_ms <= 0) {
                 return error.Transport; // the errdefer owns ctx: never deinit twice (GAP at the req_moved comment)
             }
+            // the per-recv backstop is clamped to the exchange timeout as
+            // well: a body read that blocks needs no longer than the whole
+            // exchange is allowed to take (post_timeout_s, already clamped
+            // to the run deadline by streamPost)
+            const rcv_ms: i32 = if (ctx.total_s > 0)
+                @min(ctx.stall_ms, @as(i32, @intCast(@min(ctx.total_s * std.time.ms_per_s, std.math.maxInt(i32)))))
+            else
+                ctx.stall_ms;
             const tv = std.c.timeval{
-                .sec = @divTrunc(ctx.stall_ms, 1000),
-                .usec = @rem(ctx.stall_ms, 1000) * 1000,
+                .sec = @divTrunc(rcv_ms, 1000),
+                .usec = @rem(rcv_ms, 1000) * 1000,
             };
             std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
         }
@@ -2098,6 +2173,7 @@ pub fn chatStream(
     aborted: ?*?wire.Usage,
     pen: Penalties,
     sleeper: ?Sleeper,
+    deadline_ns: ?u64,
 ) (Allocator.Error || ClientError)!StreamResult {
     var bridge_count: usize = 0;
     const body = try requestBody(a, cfg, model, msgs, tools_json, max_tokens, pen, &bridge_count);
@@ -2110,8 +2186,18 @@ pub fn chatStream(
     var declared: ?u64 = null;
     var waited_s: u64 = 0;
     var attempt: u64 = 0;
+    // the run deadline, when armed by the caller: every attempt's exchange
+    // timeout is clamped to the time left, and no retry starts past it
+    post.setDeadline(deadline_ns);
+    defer post.setDeadline(null);
     while (attempt < cfg.tuning.chat_retries) : (attempt += 1) {
         if (cancelledFlag(cancel)) return error.Cancelled;
+        if (deadline_ns) |dl| {
+            const now: i96 = Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+            if (now >= @as(i96, @intCast(dl))) {
+                return last_err orelse error.Transport;
+            }
+        }
         if (attempt > 0) {
             const secs = retryWaitS(
                 declared,
@@ -2122,6 +2208,12 @@ pub fn chatStream(
             // wait that never happens must not be announced as slept; the
             // surfaced HttpError carries the last declared window anyway
             if (!budgetAllows(cfg.tuning.chat_retry_budget_s, waited_s, secs)) break;
+            // a retry wait that would cross the run deadline is not taken
+            if (deadline_ns) |dl| {
+                const now: i96 = Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+                const left_ns: i96 = @as(i96, @intCast(dl)) - now;
+                if (left_ns <= @as(i96, @intCast(secs * std.time.ns_per_s))) break;
+            }
             // A pure transport failure with no declared window is a stall
             // or a cut stream (no progress), not a server-declared cooldown:
             // name it so an operator watching an unattended run sees why it
@@ -2689,7 +2781,7 @@ test "chat_stream: canned SSE replays through the real parser; retries see failu
     const msgs = [_]wire.ChatMessage{wire.ChatMessage.user("hi")};
     var held: std.ArrayList(u8) = .empty;
     defer held.deinit(a);
-    const res = try chatStream(a, io, &cfg, fp.iface(), "m", "http://h:1/v1", &msgs, null, 128, null, sink, .{}, .{}, null, &held, null, .off, no_sleep);
+    const res = try chatStream(a, io, &cfg, fp.iface(), "m", "http://h:1/v1", &msgs, null, 128, null, sink, .{}, .{}, null, &held, null, .off, no_sleep, null);
     try std.testing.expectEqual(@as(usize, 2), fp.calls);
     try std.testing.expectEqualStrings("Hello", res.msg.content.?);
 }
@@ -2813,7 +2905,7 @@ test "chat_stream sleeps a declared window and the notice says whose it is" {
     var held: std.ArrayList(u8) = .empty;
     defer held.deinit(a);
     var clock = TestClock{};
-    const res = try chatStream(a, io, &cfg, wp.iface(), "m", "http://h:1/v1", &msgs, null, 10, null, sink, think, note, null, &held, null, .off, clock.sleeper());
+    const res = try chatStream(a, io, &cfg, wp.iface(), "m", "http://h:1/v1", &msgs, null, 10, null, sink, think, note, null, &held, null, .off, clock.sleeper(), null);
     defer aside.deinit(std.testing.allocator); // notices: Allocator.print used the arena; the sink used testing
     try std.testing.expectEqualStrings("hi", res.msg.content.?);
     try std.testing.expectEqual(@as(usize, 2), wp.calls);
@@ -2882,7 +2974,7 @@ test "a window inside the budget is slept as declared" {
     var held: std.ArrayList(u8) = .empty;
     defer held.deinit(a);
     var clock = TestClock{};
-    const res = try chatStream(a, io, &cfg, wp.iface(), "m", "http://h:1/v1", &msgs, null, 10, null, nullSink(), nullSink(), nullSink(), null, &held, null, .off, clock.sleeper());
+    const res = try chatStream(a, io, &cfg, wp.iface(), "m", "http://h:1/v1", &msgs, null, 10, null, nullSink(), nullSink(), nullSink(), null, &held, null, .off, clock.sleeper(), null);
     try std.testing.expectEqualStrings("hi", res.msg.content.?);
     // the declared 9 s window (between the 5 s floor and the cap, inside the
     // 30 s budget) is slept exactly as stated. The pre-rewrite fixture asked
@@ -2906,7 +2998,7 @@ test "the budget stops a call before its attempts are exhausted" {
     var held: std.ArrayList(u8) = .empty;
     defer held.deinit(a);
     var clock = TestClock{};
-    const r = chatStream(a, io, &cfg, wp.iface(), "m", "http://h:1/v1", &msgs, null, 10, null, nullSink(), nullSink(), nullSink(), null, &held, null, .off, clock.sleeper());
+    const r = chatStream(a, io, &cfg, wp.iface(), "m", "http://h:1/v1", &msgs, null, 10, null, nullSink(), nullSink(), nullSink(), null, &held, null, .off, clock.sleeper(), null);
     try std.testing.expectError(error.HttpError, r);
     // exactly one 20 s window slept: the second (40 > 30) must never start
     try std.testing.expectEqual(@as(usize, 1), clock.sleeps);
@@ -2967,7 +3059,7 @@ test "the retry/stall notice reaches the operator (note) sink, not the answer si
     const note = Sink{ .ptr = &note_buf, .f = cap.makeNote };
     defer answer_buf.deinit(std.heap.page_allocator);
     defer note_buf.deinit(std.heap.page_allocator);
-    _ = try chatStream(a, io, &cfg, wp.iface(), "m", "http://h:1/v1", &msgs, null, 10, null, answer, nullSink(), note, null, &held, null, .off, no_sleep);
+    _ = try chatStream(a, io, &cfg, wp.iface(), "m", "http://h:1/v1", &msgs, null, 10, null, answer, nullSink(), note, null, &held, null, .off, no_sleep, null);
     // the retry notice is on the operator channel...
     try std.testing.expect(std.mem.indexOf(u8, note_buf.items, "[retry 1 after") != null);
     //...and never in the answer stream (stdout must stay the model's reply)
@@ -2987,7 +3079,7 @@ test "no budget by default paces purely on attempts" {
     var held: std.ArrayList(u8) = .empty;
     defer held.deinit(a);
     var clock = TestClock{};
-    const r = chatStream(a, io, &cfg, wp.iface(), "m", "http://h:1/v1", &msgs, null, 10, null, nullSink(), nullSink(), nullSink(), null, &held, null, .off, clock.sleeper());
+    const r = chatStream(a, io, &cfg, wp.iface(), "m", "http://h:1/v1", &msgs, null, 10, null, nullSink(), nullSink(), nullSink(), null, &held, null, .off, clock.sleeper(), null);
     try std.testing.expectError(error.HttpError, r);
     // chat_retries = 3: exactly two 5 s windows honored, never a third
     try std.testing.expectEqual(@as(usize, 2), clock.sleeps);
@@ -3286,6 +3378,71 @@ test "a server that never sends the head dies at the stall window" {
     }
     try std.testing.expect(h.done.load(.monotonic)); // must not outlive the window
     try std.testing.expectEqual(@as(?anyerror, error.Transport), h.err);
+}
+
+test "the run deadline clamps a silent head: post_timeout_s 600, deadline 1s" {
+    // the run deadline (max_run_seconds, armed by chatStream via
+    // setDeadline) must reach the CONNECT and the silent-head poll: a run
+    // limit of 2 s must not overrun by post_timeout_s (600 s) or even by
+    // stall_timeout_s (120 s). The head poll is sliced and clamped to the
+    // exchange timeout, which streamPost clamps to the time left.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const addr = Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var server = try addr.listen(std.testing.io, .{});
+    defer server.deinit(std.testing.io);
+    const port = server.socket.address.ip4.port;
+    var slow = SlowServer{ .io = std.testing.io, .server = server, .silent_head = true };
+    const t = try std.Thread.spawn(.{}, SlowServer.run, .{&slow});
+    defer t.join();
+    var tun = config.Tuning{};
+    tun.stall_timeout_s = 120; // would hold the head 120 s: the clamp must win
+    tun.post_timeout_s = 600;
+    const http = try a.create(HttpClientPost);
+    http.* = HttpClientPost.init(a, std.testing.io, "", tun);
+    const now: i96 = Io.Clock.Timestamp.now(std.testing.io, .awake).raw.nanoseconds;
+    http.active_deadline_ns = @intCast(now + 1 * std.time.ns_per_s);
+    const url = try a.print("http://127.0.0.1:{d}/v1/x", .{port});
+    const t0 = Io.Clock.Timestamp.now(std.testing.io, .awake);
+    const r = http.streamPost(a, url, "{}", a);
+    const elapsed_ms: i64 = @intCast(@divTrunc(t0.durationTo(Io.Clock.Timestamp.now(std.testing.io, .awake)).raw.nanoseconds, std.time.ns_per_ms));
+    try std.testing.expectError(error.Transport, r);
+    try std.testing.expect(elapsed_ms < 5000); // ~1 s, not 120 s and not 600 s
+}
+
+test "the run deadline clamps a streaming read: silent body, deadline 1s" {
+    // the body read itself: stall_timeout_s 120 would allow a 120 s silence;
+    // with the run deadline armed the exchange timeout (clamped to the time
+    // left) and the sliced body poll end the read at the deadline.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const addr = Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var server = try addr.listen(std.testing.io, .{});
+    defer server.deinit(std.testing.io);
+    const port = server.socket.address.ip4.port;
+    var slow = SlowServer{ .io = std.testing.io, .server = server, .silent_close_ms = 30_000 };
+    const t = try std.Thread.spawn(.{}, SlowServer.run, .{&slow});
+    defer t.join();
+    var tun = config.Tuning{};
+    tun.stall_timeout_s = 120;
+    tun.post_timeout_s = 600;
+    const http = try a.create(HttpClientPost);
+    http.* = HttpClientPost.init(a, std.testing.io, "", tun);
+    const now: i96 = Io.Clock.Timestamp.now(std.testing.io, .awake).raw.nanoseconds;
+    http.active_deadline_ns = @intCast(now + 1 * std.time.ns_per_s);
+    const url = try a.print("http://127.0.0.1:{d}/v1/x", .{port});
+    const t0 = Io.Clock.Timestamp.now(std.testing.io, .awake);
+    // streamPost returns the 200 head; the FIRST next() still needs data
+    // (head arrives, then silence). The active_cancel path is not armed, so
+    // the poll only notices the clamped total_s deadline.
+    var stream = try http.streamPost(a, url, "{}", a);
+    var sink_buf: std.ArrayList(u8) = .empty;
+    const err = stream.next(&sink_buf, a);
+    const elapsed_ms: i64 = @intCast(@divTrunc(t0.durationTo(Io.Clock.Timestamp.now(std.testing.io, .awake)).raw.nanoseconds, std.time.ns_per_ms));
+    try std.testing.expectError(error.Transport, err);
+    try std.testing.expect(elapsed_ms < 5000);
 }
 
 test "a keepalive-dripping stream dies at the stall window, not the post deadline" {
@@ -3597,7 +3754,7 @@ test "chat_stream does not retry what will never change" {
     const msgs = [_]wire.ChatMessage{wire.ChatMessage.user("hi")};
     var held: std.ArrayList(u8) = .empty;
     defer held.deinit(a);
-    const r = chatStream(a, io, &cfg, wp.iface(), "m", "http://h:1/v1", &msgs, null, 10, null, nullSink(), nullSink(), nullSink(), null, &held, null, .off, no_sleep);
+    const r = chatStream(a, io, &cfg, wp.iface(), "m", "http://h:1/v1", &msgs, null, 10, null, nullSink(), nullSink(), nullSink(), null, &held, null, .off, no_sleep, null);
     try std.testing.expectError(error.HttpError, r);
     try std.testing.expectEqual(@as(usize, 1), wp.calls); // RED: 3 today
 }

@@ -63,6 +63,9 @@ pub fn stopReason(s: engine.Stop) []const u8 {
         .max_tokens => "max_tokens",
         .step_limit, .repeat_loop, .no_progress, .stream_loop, .context_exhausted => "max_turn_requests",
         .checks_failed, .reported, .no_report, .empty_reply => "end_turn",
+        // ACP has no timeout stop reason: the turn stops like a cancel, and
+        // the real cause rides `_meta["kabli/stop"] = "timeout"`.
+        .timeout => "cancelled",
         .cancelled => "cancelled",
     };
 }
@@ -125,6 +128,9 @@ test "toolKind and stopReason" {
     try std.testing.expectEqualStrings("max_turn_requests", stopReason(.repeat_loop));
     try std.testing.expectEqualStrings("end_turn", stopReason(.checks_failed));
     try std.testing.expectEqualStrings("cancelled", stopReason(.cancelled));
+    // ACP has no timeout reason: the turn stops as cancelled and the cause
+    // rides _meta["kabli/stop"] = "timeout" (not max_turn_requests)
+    try std.testing.expectEqualStrings("cancelled", stopReason(.timeout));
 }
 
 // Pack — per-conversation state ----
@@ -2206,10 +2212,11 @@ pub fn handlePrompt(self: *Srv, idv: std.json.Value, params: std.json.Value) !vo
     // supervision tail (supervise_turn, single-thread form):
     // note_end, then slot restore / closing removal, then the answer
     const report: ?std.json.Value = eng.ctx.reported;
+    const rep_presence: ?[]const u8 = if (eng.ctx.report == null) null else if (report != null) "delivered" else "missing";
     if (stop_res) |s| {
-        pack.roll.noteEnd(self.io, s.name(), null);
+        pack.roll.noteEnd(self.io, s.name(), null, rep_presence);
     } else |_| {
-        pack.roll.noteEnd(self.io, "error", null);
+        pack.roll.noteEnd(self.io, "error", null, rep_presence);
     }
     self.smu.lock();
     var done_slot = self.sessions.get(sid) orelse Slot{ .pack = null, .cancel = cancel };
@@ -2227,9 +2234,20 @@ pub fn handlePrompt(self: *Srv, idv: std.json.Value, params: std.json.Value) !vo
         self.smu.unlock();
     }
     if (stop_res) |s| {
+        if (s == .timeout) {
+            // a person watching the editor sees why the turn stopped
+            // (agent_message_chunk); the stop reason is "cancelled" and the
+            // cause is in _meta
+            self.conn.update(sid, obj(a, &.{
+                .{ "sessionUpdate", str("agent_message_chunk") },
+                .{ "content", obj(a, &.{ .{ "type", str("text") }, .{ "text", str("[time limit reached]") } }) },
+            }));
+            drainOut(self);
+        }
         var result = obj(a, &.{.{ "stopReason", str(stopReason(s)) }});
         var meta: std.json.ObjectMap = .{};
         meta.put(a, "kabli/usage", usageMeta(a, &pack.totals)) catch {};
+        if (s == .timeout) meta.put(a, "kabli/stop", str("timeout")) catch {};
         if (report) |rep| {
             meta.put(a, "kabli/report", rep) catch {};
         }

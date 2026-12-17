@@ -458,14 +458,39 @@ pub const Rollout = struct {
         try self.writeSortedRowIn(io, sa, .{ .object = row });
     }
 
-    /// note_end (stop + optional exit code).
-    pub fn noteEnd(self: *Rollout, io: std.Io, stop: []const u8, exit_code: ?i32) void {
-        self.writeEnd(io, stop, exit_code) catch {
+    /// note_time_budget — the run's time limit and when its clock started
+    /// (`.awake` monotonic ns). A reader computes the real window from it:
+    /// the limit counts active model work from THIS point, not startup.
+    pub fn noteTimeBudget(self: *Rollout, io: std.Io, start_ns: u64, limit_s: u64, reserve_s: u64) void {
+        self.writeTimeBudget(io, start_ns, limit_s, reserve_s) catch {
             std.debug.print("rollout write failed\n", .{});
         };
     }
 
-    fn writeEnd(self: *Rollout, io: std.Io, stop: []const u8, exit_code: ?i32) !void {
+    fn writeTimeBudget(self: *Rollout, io: std.Io, start_ns: u64, limit_s: u64, reserve_s: u64) !void {
+        var scratch = std.heap.ArenaAllocator.init(scratch_backing);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var row = try std.json.ObjectMap.init(sa, &.{}, &.{});
+        try row.put(sa, "type", .{ .string = "event" });
+        try row.put(sa, "kind", .{ .string = "time_budget" });
+        try row.put(sa, "start_ns", .{ .integer = @intCast(start_ns) });
+        try row.put(sa, "limit_s", .{ .integer = @intCast(limit_s) });
+        try row.put(sa, "reserve_s", .{ .integer = @intCast(reserve_s) });
+        try self.writeSortedRowIn(io, sa, .{ .object = row });
+    }
+
+    /// note_end (stop + optional exit code + report presence).
+    /// `report` is "delivered" | "missing" when the run expected a report
+    /// (a schema was set); null otherwise. A coordinator reading only the
+    /// file learns whether a report arrived, not just the exit code.
+    pub fn noteEnd(self: *Rollout, io: std.Io, stop: []const u8, exit_code: ?i32, report: ?[]const u8) void {
+        self.writeEnd(io, stop, exit_code, report) catch {
+            std.debug.print("rollout write failed\n", .{});
+        };
+    }
+
+    fn writeEnd(self: *Rollout, io: std.Io, stop: []const u8, exit_code: ?i32, report: ?[]const u8) !void {
         var scratch = std.heap.ArenaAllocator.init(scratch_backing);
         defer scratch.deinit();
         const sa = scratch.allocator();
@@ -474,6 +499,7 @@ pub const Rollout = struct {
         try row.put(sa, "kind", .{ .string = "end" });
         try row.put(sa, "stop", .{ .string = stop });
         try row.put(sa, "exit_code", if (exit_code) |c| std.json.Value{ .integer = c } else .null);
+        if (report) |r| try row.put(sa, "report", .{ .string = r });
         try self.writeSortedRowIn(io, sa, .{ .object = row });
     }
 
@@ -1132,7 +1158,7 @@ test "rollout rows reclaim their scratch" {
     const base = cnt.live;
     r.logMsg(io, ChatMessage.user("hi"));
     r.logMsg(io, ChatMessage.user("again"));
-    r.noteEnd(io, "end_turn", 0);
+    r.noteEnd(io, "end_turn", 0, null);
     r.noteCompaction(io, 42);
     try std.testing.expectEqual(base, cnt.live);
 }
