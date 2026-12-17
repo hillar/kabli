@@ -224,6 +224,13 @@ session log also has a `time_budget` event with the start time, the
 limit and the reserve. The checks do not run on a timeout stop, and the
 `--checks-out` file says `skipped`.
 
+A jooksupoiss worker gets a share of the parent's budget. The share is
+the parent's remaining time minus the parent's reserve. If no share is
+left, the tool returns an error at once. The worker config never holds
+`max_run_seconds`; the share goes on the command line. At the parent's
+work deadline or on cancel, Kabli kills the worker's process group, so
+no child or grandchild outlives the run.
+
 ## 8. The dumpable flag on Linux
 
 On Linux, kabli clears the dumpable flag after it reads the API key.
