@@ -1,12 +1,29 @@
-# Builds the kabli executables and runs the tests on Linux and macOS for every
-# pull request and every push to main, and checks the Zig formatting. Native
-# only: no cross-target test runs, and the meta llms step is not involved here.
+# Builds the kabli executables and runs the tests on Linux and macOS, and
+# checks the Zig formatting. Runs only on source changes (paths filter); the
+# macOS job needs the Linux job, so it is skipped, not queued, when Linux
+# fails. Native only: no cross-target test runs, and the meta llms step is not
+# involved here.
 name: Tests
 
 on:
   push:
     branches: [main]
+    paths:
+      - build.zig
+      - build.zig.zon
+      - deps/**
+      - src/**
+      - meta/**
+      - .github/workflows/tests.yml
   pull_request:
+    paths:
+      - build.zig
+      - build.zig.zon
+      - deps/**
+      - src/**
+      - meta/**
+      - .github/workflows/tests.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,12 +32,23 @@ env:
   ZIG: 0.17.1
 
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG }}
+      - name: Format
+        run: zig fmt --check build.zig src meta
+      - name: Build
+        run: zig build
+      - name: Test
+        run: zig build test --summary all
+
+  macos:
+    needs: linux
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
