@@ -2533,7 +2533,9 @@ pub fn turn(
         const tbudget = eng.time_budget;
         if (tbudget.isOn()) {
             const tnow = awakeNowNs(io);
-            if (!time_note_sent and tbudget.warnDue(tnow)) {
+            // the soft note only warns about time that still exists: past
+            // the work deadline the finalization note is the message
+            if (!time_note_sent and tbudget.warnDue(tnow) and !tbudget.workExpired(tnow)) {
                 time_note_sent = true;
                 const left_s = @max(1, tbudget.workLeftSeconds(tnow));
                 const note = try timeSoftNote(a, left_s);
@@ -3549,17 +3551,21 @@ pub fn turn(
         // The time budget's work deadline passed: the loop ended on purpose.
         // Request the report inside the derived reserve (one attempt,
         // bounded by the time left until the total deadline).
-        // The soft note (only when the limit is >= 30 s) may have been due at
-        // this very point or skipped when a request was cut mid-flight; push
-        // it once before the finalization note so the model sees the reason.
+        // The soft note (only when the limit is >= 30 s) may have been
+        // skipped when a request was cut mid-flight. When it was not sent
+        // and work time is left, push it once; its number is the time to
+        // the WORK deadline. If the work deadline has passed too, the
+        // finalization note alone is the honest message.
         const tb_end = eng.time_budget;
         if (!time_note_sent and tb_end.warn_ns != 0) {
             time_note_sent = true;
             const tnow0 = awakeNowNs(io);
-            const left_s = @max(1, tb_end.leftSeconds(tnow0));
-            const soft = try timeSoftNote(a, left_s);
-            uiNote(eng, soft);
-            try pushLog(a, eng, sess, wire.ChatMessage.user(soft));
+            const work_left_s = tb_end.workLeftSeconds(tnow0);
+            if (work_left_s > 0) {
+                const soft = try timeSoftNote(a, work_left_s);
+                uiNote(eng, soft);
+                try pushLog(a, eng, sess, wire.ChatMessage.user(soft));
+            }
         }
         const note = FINAL_REPORT_TIME;
         uiNote(eng, note);
@@ -3596,6 +3602,23 @@ const EchoImpl = struct {
     }
 };
 const echo_tool = engine.Tool{ .ptr = &tool_dummy, .nameFn = EchoImpl.n, .descriptionFn = EchoImpl.d, .schemaFn = EchoImpl.s, .runFn = EchoImpl.r };
+
+const ExpireImpl = struct {
+    fn n(_: *anyopaque) []const u8 {
+        return "expire";
+    }
+    fn d(_: *anyopaque) []const u8 {
+        return "move the time budget's work deadline into the past";
+    }
+    fn s(_: *anyopaque, al: Allocator) anyerror![]const u8 {
+        return al.dupe(u8, "{\"type\":\"object\"}");
+    }
+    fn r(_: *anyopaque, _: []const u8, eng: *engine.Engine, al: Allocator) anyerror!engine.ToolResult {
+        eng.time_budget.work_deadline_ns = 1;
+        return .{ .content = try al.dupe(u8, "expired"), .ok = true, .self_capped = false };
+    }
+};
+const expire_tool = engine.Tool{ .ptr = &tool_dummy, .nameFn = ExpireImpl.n, .descriptionFn = ExpireImpl.d, .schemaFn = ExpireImpl.s, .runFn = ExpireImpl.r };
 
 const McpxImpl = struct {
     fn n(_: *anyopaque) []const u8 {
@@ -6225,7 +6248,7 @@ test "time budget: runTurn derives the budget from max_run_seconds and skips the
     try testing.expectEqual(@as(u64, 6), h2.eng.time_budget.reserve_s);
 }
 
-test "time budget: a timeout stop with a >=30s limit pushes the soft note once before the finalization note" {
+test "time budget: a timeout stop with a >=30s limit and no work time left pushes only the finalization note" {
     var t = std.Io.Threaded.init(std.testing.allocator, .{});
     defer t.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -6234,19 +6257,75 @@ test "time budget: a timeout stop with a >=30s limit pushes the soft note once b
     const f = try frameText(a, "late", "stop");
     var h = try mkHarness(a, t.io(), &.{f}, 5, 0, .{});
     defer h.sess.deinit(a);
-    // a limit >= 30 has a warn point; armed long ago so the work deadline is
-    // expired when the loop starts (the mid-request-cut case lands here too)
-    h.eng.time_budget = engine.TimeBudget.start(0, 60);
+    // the work deadline and the hard limit are both in the past (an expired
+    // budget): the loop ends on .timeout at once, and there is no time left
+    // for a report request either
+    const now: u64 = @intCast(std.Io.Clock.Timestamp.now(t.io(), .awake).raw.nanoseconds);
+    h.eng.time_budget = .{
+        .deadline_ns = now,
+        .work_deadline_ns = now,
+        .warn_ns = now,
+        .reserve_s = 6,
+        .limit_s = 30,
+    };
     const reg = [_]engine.Tool{echo_tool};
     const stop = try turn(a, h.eng, h.sess, &reg, &.{}, false);
     try testing.expectEqual(Stop.timeout, stop);
     var soft: usize = 0;
     var hard: usize = 0;
+    var final_requests: usize = 0;
     for (h.sess.messages.items) |m| {
         const c = m.content orelse continue;
         if (std.mem.startsWith(u8, c, "[Time limit: about ")) soft += 1;
         if (std.mem.startsWith(u8, c, "[The time limit was reached.")) hard += 1;
+        if (std.mem.startsWith(u8, c, "[The run was stopped by a limit.")) final_requests += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), soft);
+    try testing.expectEqual(@as(usize, 1), hard);
+    // the finalization note (FINAL_REPORT) is only pushed by the report
+    // request; with no reserve left, no request was made
+    try testing.expectEqual(@as(usize, 0), final_requests);
+}
+
+test "time budget: a timeout stop with work time left pushes the soft note once with the work seconds left" {
+    var t = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // step 1: a tool call (whose run moves the work deadline into the past);
+    // step 2: a final text reply. The next loop pass then trips the timeout.
+    const s1 = try frameCall(a, "c1", "expire", "{}");
+    const s2 = try frameText(a, "late", "stop");
+    var h = try mkHarness(a, t.io(), &.{ s1, s2 }, 5, 0, .{});
+    defer h.sess.deinit(a);
+    // the warn point is in the past, the WORK deadline is 20 s ahead and
+    // the hard limit 27 s ahead: the note must give the time to the work
+    // deadline, not to the hard limit. The tool call moves the work
+    // deadline into the past, so the next loop pass trips the timeout stop.
+    const now: u64 = @intCast(std.Io.Clock.Timestamp.now(t.io(), .awake).raw.nanoseconds);
+    h.eng.time_budget = .{
+        .deadline_ns = now + 27 * std.time.ns_per_s,
+        .work_deadline_ns = now + 20 * std.time.ns_per_s,
+        .warn_ns = 1,
+        .reserve_s = 7,
+        .limit_s = 27,
+    };
+    const reg = [_]engine.Tool{expire_tool};
+    const stop = try turn(a, h.eng, h.sess, &reg, &.{}, false);
+    try testing.expectEqual(Stop.timeout, stop);
+    var soft: usize = 0;
+    var hard: usize = 0;
+    var saw_20 = false;
+    for (h.sess.messages.items) |m| {
+        const c = m.content orelse continue;
+        if (std.mem.startsWith(u8, c, "[Time limit: about ")) {
+            soft += 1;
+            if (std.mem.indexOf(u8, c, "about 20s left") != null) saw_20 = true;
+        }
+        if (std.mem.startsWith(u8, c, "[The time limit was reached.")) hard += 1;
     }
     try testing.expectEqual(@as(usize, 1), soft);
     try testing.expectEqual(@as(usize, 1), hard);
+    try testing.expect(saw_20);
 }

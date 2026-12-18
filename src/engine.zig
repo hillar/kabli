@@ -235,7 +235,9 @@ pub const Tool = struct {
 /// for the final report is derived from the limit, not configured:
 ///   reserve = clamp(L/5, 1, 30)  seconds  (the report request's window)
 ///   work_deadline = start + (L - reserve)  — the loop stops here
-///   warn          = start + L*0.8          — soft note, only if L >= 30
+///   warn          = start + min(L*0.8, L - 2*reserve)  — soft note, only
+///                   if L >= 30; at least one reserve of work remains
+///                   after the note
 pub const TimeBudget = struct {
     deadline_ns: u64 = 0,
     work_deadline_ns: u64 = 0,
@@ -258,7 +260,13 @@ pub const TimeBudget = struct {
         return .{
             .deadline_ns = now_ns +| L_ns,
             .work_deadline_ns = now_ns +| (L_ns -| reserve * std.time.ns_per_s),
-            .warn_ns = if (limit_s >= 30) now_ns +| (L_ns / 5) * 4 else 0,
+            .warn_ns = if (limit_s >= 30) blk: {
+                // the note fires at 80% but never later than one reserve
+                // before the work stop, so the model always has a reserve
+                // of work time left after it (L <= 150: 80% == work stop)
+                const warn_off = @min((L_ns / 5) * 4, L_ns -| 2 * reserve * std.time.ns_per_s);
+                break :blk now_ns +| warn_off;
+            } else 0,
             .reserve_s = reserve,
             .limit_s = limit_s,
         };
@@ -513,7 +521,8 @@ pub const Engine = struct {
     /// measures active time, not wall-clock.
     ///   deadline_ns    the total limit L (now + L*1e9)
     ///   work_deadline_ns  L - reserve: the loop stops here
-    ///   warn_ns       L * 0.8: the soft note fires once here (only L >= 30s)
+    ///   warn_ns       min(L * 0.8, L - 2 * reserve): the soft note fires
+    ///                 once here (only L >= 30s)
     time_budget: TimeBudget = .{},
     /// per-run tool context, one slot per tool family: the tool modules own
     /// the concrete type and cast (engine cannot import them: the import
@@ -1081,11 +1090,31 @@ test "TimeBudget: zero limit is off; the reserve is derived and never adds to th
     try testing.expectEqual(@as(u64, 1000 * S + 600 * S), b600.deadline_ns);
     // warn at 80%: 480 s past start
     try testing.expectEqual(@as(u64, 1000 * S + 480 * S), b600.warn_ns);
-    // L=60: reserve = 12; warn at 48 s
+    // L=60: reserve = 12; work stops at 48 s. 80% is 48 s (== work stop),
+    // so the note fires one reserve earlier, at L - 2*reserve = 36 s:
+    // 12 s of work remain after it.
     const b60 = TimeBudget.start(0, 60);
     try testing.expectEqual(@as(u64, 12), b60.reserve_s);
     try testing.expectEqual(@as(u64, 48 * S), b60.work_deadline_ns);
-    try testing.expectEqual(@as(u64, 48 * S), b60.warn_ns);
+    try testing.expectEqual(@as(u64, 36 * S), b60.warn_ns);
+    try testing.expect(b60.warn_ns < b60.work_deadline_ns);
+    try testing.expectEqual(@as(u64, 12), b60.workLeftSeconds(b60.warn_ns));
+    // L=30: reserve = 6; work stops at 24 s; the note fires at 18 s
+    const b30 = TimeBudget.start(0, 30);
+    try testing.expectEqual(@as(u64, 6), b30.reserve_s);
+    try testing.expectEqual(@as(u64, 24 * S), b30.work_deadline_ns);
+    try testing.expectEqual(@as(u64, 18 * S), b30.warn_ns);
+    // L=150: reserve = 30; work stops at 120 s; the note fires at 90 s
+    const b150 = TimeBudget.start(0, 150);
+    try testing.expectEqual(@as(u64, 30), b150.reserve_s);
+    try testing.expectEqual(@as(u64, 120 * S), b150.work_deadline_ns);
+    try testing.expectEqual(@as(u64, 90 * S), b150.warn_ns);
+    // L=300: reserve = 30 (clamped); work stops at 270 s; 80% is 240 s,
+    // which already leaves a reserve of work: the warn point is 240 s.
+    const b300 = TimeBudget.start(0, 300);
+    try testing.expectEqual(@as(u64, 30), b300.reserve_s);
+    try testing.expectEqual(@as(u64, 240 * S), b300.warn_ns);
+    try testing.expectEqual(@as(u64, 30), b300.workLeftSeconds(b300.warn_ns));
     // L=10: reserve = min(2,30) = 2; no warn point under 30 s
     const b10 = TimeBudget.start(0, 10);
     try testing.expectEqual(@as(u64, 2), b10.reserve_s);

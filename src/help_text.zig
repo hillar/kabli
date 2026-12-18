@@ -1204,7 +1204,7 @@ pub const HELP_SKILL =
 /// The one place the product version is written. `--version`, the repl
 /// banner and the ACP `agentInfo.version` all read it; the release workflow
 /// names assets from the git tag, so the tag and this string move together.
-pub const version = "0.1.2";
+pub const version = "0.1.3";
 
 pub const VERSION = "kabli " ++ version;
 

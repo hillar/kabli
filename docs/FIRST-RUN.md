@@ -98,7 +98,10 @@ The last part of the limit is reserved for the final report
 process exits by the limit. The request, connect, write and shell
 timeouts are clamped to the time left, so a silent endpoint cannot
 overrun it. A soft note (`[Time limit: about Ns left. ...]`) is sent
-once at 80% when the limit is at least 30 s. Stop is `timeout`, exit 9
+once when the limit is at least 30 s, at 80% but no later than one
+reserve before the work stop, so at least one reserve of work time
+remains after it. `N` is the time to the work deadline. Stop is
+`timeout`, exit 9
 (not `timeout(1)`'s 124): the session file has an `end` row with
 `stop: timeout` and `report: delivered|missing`, and the report file is
 written only if the report arrived. The session log records a

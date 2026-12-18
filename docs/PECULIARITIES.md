@@ -19,8 +19,9 @@ server uses its own id field, put the field in `extra_body`
 
 Kabli sends one header on each request. The tuning key `session_header`
 controls the header. The default is on. The default header name is
-`x-opencode-session`. The tuning key `session_header_name` changes the
-name.
+`x-opencode-session`. The default name is borrowed from another product;
+it stays because some routers expect it. The tuning key
+`session_header_name` changes the name.
 
 A load-balanced cluster uses the header to send a conversation to the
 same worker. The worker keeps the prefix cache of that conversation.
@@ -195,8 +196,12 @@ No guard fires. The prompt must tell the model to check the state first.
 Kabli counts failed runs of one signature across writes. Only a passing
 run clears the count. Kabli also counts consecutive failures of one tool
 with the same error text. For this count, kabli removes digits, paths and
-whitespace from the error text. The key `repeat_error_stop` ends the run
-at the limit.
+whitespace from the error text. The key `repeat_error_stop` (default 5)
+ends the run at the limit. It counts write-class tools only: `write_file`,
+`apply_patch` and other tools that are not pure reads. It does not count
+`read_file`, `grep`, `list_skills`, `read_skill` or `shell`. A success, a
+different tool or a different error text resets the count. The shell has
+its own limits (`shell_repeat_limit`, `verify_fail_stop`).
 
 ### 7.4. Similar steps
 
@@ -240,10 +245,14 @@ silent endpoint cannot overrun the limit, because kabli clamps the
 connect, write, head, body and shell timeouts to the time left. A retry
 wait that would cross the limit is not taken.
 
-A soft note (`[Time limit: about Ns left. ...]`) goes out once at 80 %
-when the limit is at least 30 s. For a limit up to 150 s, the reserve
-is `limit / 5`. The 80 % point is then the same as the work stop. For a
-limit above 150 s, the reserve stops at 30 s and the note comes first.
+A soft note (`[Time limit: about Ns left. ...]`) goes out once when the
+limit is at least 30 s. The note fires at 80 % of the limit, but never
+later than one reserve before the work stop: at `min(80 %, limit −
+2·reserve)`. The model therefore has at least one reserve of work time
+left after the note. The number `N` in the note is the time to the work
+deadline, not to the hard limit. If the work deadline has already
+passed when the note would fire, the note is not sent; the final report
+request is the only message.
 
 A stopped run has stop `timeout` and exit code 9. This is not
 `timeout(1)`'s 124. The session file stays valid. The `end` row names
@@ -264,10 +273,24 @@ no child or grandchild outlives the run.
 
 On Linux, kabli clears the dumpable flag after it reads the API key.
 Kabli calls `prctl(PR_SET_DUMPABLE, 0)`. Therefore, a shell child cannot
-read the key from `/proc/<ppid>/environ`.
+read the key from `/proc/<ppid>/environ`. This is the only thing that
+keeps an `api_key_env` key out of a same-user child's reach: with
+`api_key_env`, the key is in kabli's environment. With `api_key_file`, the
+key is not in the environment; only the file holds it.
 
-macOS has no such call. In shell mode `open`, the warning at the start
-says that the key is reachable.
+The flag does not hide the key file itself. A same-user process can open
+the file if it can name it. The file-tool gate denies the key path, and
+the shell gate denies a command segment that names the key path or its
+basename. Both are lexical checks and best effort: a computed or encoded
+path still reads the file. A separate user id or a gateway is the real
+boundary.
+
+macOS has no such call. On native macOS the environment of a same-user
+process is readable by a shell child (for example with `ps -E`), and the
+key file has the same best-effort checks as on Linux. Inside a Linux
+container, such as Podman or Apple `container`, the Linux path applies.
+In shell mode `open`, the warning at the start says that the key is
+reachable.
 
 ## 9. There is no read-only mode. The operator builds one.
 
@@ -312,6 +335,38 @@ caller's user id and the caller's network. It can read any file that
 user can read. For a hard boundary, run kabli as another user or in a
 container.
 
-The symlink trap denies a path that spells a target other than the path
-on disk. This includes a symlinked parent such as `/tmp` on macOS. Use
-the real path in a rule.
+The symlink trap denies a call whose canonical target is outside the
+canonical workspace root. A benign alias inside the root is not a trap:
+on macOS `/tmp` resolves to `/private/tmp`, and both are the same root.
+The path a rule matches is the spelled path, not the resolved one; use
+the real path in a rule for a trapped call. `read_skill` skips the trap
+because it reads an operator-configured path, not a model-supplied one.
+Hard links are invisible to the trap; the key file has a separate inode
+check.
+
+## 10. `shell = "gated" | "open"`
+
+The top-level key `shell` (or `--shell-open` / `--shell-gated`) sets the
+operator authority switch.
+
+- `gated` (default): every shell command must match a policy rule. A
+  redirect to a file and a command substitution (`$()`, backticks) are
+  unmatched, so they are denied in `exec` and ask in `repl` and ACP.
+- `open`: unmatched commands, redirect-to-file and command substitution
+  are allowed. Explicit `deny` rules, the api-key-file check, the
+  file-tool gate, MCP and jooksupoiss stay gated. An `ask` rule still
+  asks in `repl` and ACP; in `exec` it allows.
+
+The mode is set at startup only. There is no ACP method and no environment
+variable for it. Open mode prints one warning line at startup and records
+it in the session log. With an API key present and no working dumpable
+flag, the warning says the key is reachable (section 8).
+
+## 11. ACP clients can narrow, not raise
+
+An ACP client can lower the starting authority, but it cannot raise it
+past the mode kabli started with. Enabling `yolo`, an `auto_continue`
+count above the startup maximum, or a `max_tokens` value above the
+startup maximum needs the operator flag `--acp-allow-escalation`. Without
+the flag such a request is rejected with JSON-RPC error `-32602`. A raise
+that the flag permits is logged.
