@@ -82,6 +82,10 @@ pub const ToolDeny = union(enum) {
     /// — the gate refuses rather than guess. The payload
     /// is a static description, never owned bytes.
     oom_deny: []const u8,
+    /// the path could not be resolved because a directory on the way is not
+    /// readable/searchable by the run's user (EACCES). The gate fails closed
+    /// and says so; this is NOT an allocation failure.
+    permission_denied: PathView,
     /// an explicit `decision = "deny"` tool_rule matched
     rule_deny: struct { tool: []const u8, path: ?[]const u8 },
     /// exec fail-closed: no rule matched and the opt-in is absent
@@ -171,6 +175,7 @@ pub fn freeToolDeny(self: *const Policy, r: ?ToolDeny) void {
             self.a.free(t.given);
             self.a.free(t.on_disk);
         },
+        .permission_denied => |p| self.a.free(p),
         else => {},
     }
 }
@@ -310,7 +315,7 @@ pub const Policy = struct {
                 defer bb.deinit(self.a);
                 break :blk self.a.dupe(u8, bb.items) catch return true;
             },
-            .oom => return true, // fail closed: could not resolve the key
+            .oom, .denied => return true, // fail closed: could not resolve the key
         };
         defer self.a.free(kbuf);
         const pc = canonForCompare(proc_io, self.a, path);
@@ -320,7 +325,7 @@ pub const Policy = struct {
                 defer bb.deinit(self.a);
                 break :blk self.a.dupe(u8, bb.items) catch return true;
             },
-            .oom => return true, // could not resolve the target: deny
+            .oom, .denied => return true, // could not resolve the target: deny
         };
         defer self.a.free(pbuf);
         // Hard-link aliases share an inode + device; run this ALWAYS (not only
@@ -1203,6 +1208,7 @@ pub fn normLex(a: Allocator, p: PathView) Allocator.Error!PathBuf {
 pub const PhysicalScan = union(enum) {
     none,
     oom,
+    denied,
     resolved: PathBuf,
 };
 
@@ -1214,9 +1220,12 @@ pub const Canon = union(enum) {
     /// names survives. Callers compare the canonical directory + basename so a
     /// recreated file is still caught. Carries the canonical dir.
     missing: PathBuf,
-    /// A real resolution failure (permission, race, a removed component). The
-    /// gate must fail CLOSED — deny and say why — never silently allow.
+    /// A real resolution failure (race, a removed component, an unexpected
+    /// error). The gate must fail CLOSED — deny and say why — never silently allow.
     oom,
+    /// A directory on the way is not readable/searchable by this process
+    /// (EACCES/EPERM from realpath). Fail closed, but report the real cause.
+    denied,
 };
 
 /// Canonicalize `p` for a security comparison: realpath (follows symlinks, so
@@ -1227,6 +1236,7 @@ pub fn canonForCompare(io: std.Io, a: Allocator, p: PathView) Canon {
     switch (resolvePhysical(io, a, p)) {
         .resolved => |c| return .{ .ok = c },
         .oom => return .oom,
+        .denied => return .denied,
         .none => {
             // No existing ancestor for the full path. Return the canonical
             // form of the parent dir (if it resolves) so the basename compare
@@ -1237,6 +1247,7 @@ pub fn canonForCompare(io: std.Io, a: Allocator, p: PathView) Canon {
                 switch (resolvePhysical(io, a, parent)) {
                     .resolved => |pc| return .{ .missing = pc },
                     .oom => return .oom, // a parent we cannot resolve is a guard failure, not a lexical fallback
+                    .denied => return .denied,
                     .none => {},
                 }
             }
@@ -1256,6 +1267,7 @@ pub fn resolvePhysical(io: std.Io, a: Allocator, p: PathView) PhysicalScan {
     switch (realPath(io, a, lex.items)) {
         .resolved => |c| return .{ .resolved = c },
         .oom => return .oom,
+        .denied => return .denied,
         .enoent => {},
     }
     // walk up to the longest existing ancestor, re-attach the tail
@@ -1279,6 +1291,7 @@ pub fn resolvePhysical(io: std.Io, a: Allocator, p: PathView) PhysicalScan {
         if (head.len == 0) head = "/";
         switch (realPath(io, a, head)) {
             .oom => return .oom,
+            .denied => return .denied,
             .enoent => continue,
             .resolved => |c| {
                 var out = c;
@@ -1306,12 +1319,13 @@ pub fn resolvePhysical(io: std.Io, a: Allocator, p: PathView) PhysicalScan {
 /// (allocation / permission / race). Conflating "absent" with "failed" was a
 /// fail-open: a path that only *seemed* absent walked up and returned.none
 /// (no trap). Only ENOENT may continue the walk; any other error is.oom.
-const RealPathScan = union(enum) { resolved: PathBuf, enoent, oom };
+const RealPathScan = union(enum) { resolved: PathBuf, enoent, oom, denied };
 
 fn realPath(io: std.Io, a: Allocator, p: []const u8) RealPathScan {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const n = std.Io.Dir.cwd().realPathFile(io, p, &buf) catch |e| return switch (e) {
         error.FileNotFound => .enoent,
+        error.AccessDenied => .denied,
         else => .oom,
     };
     var out: PathBuf = .empty;
@@ -1350,6 +1364,7 @@ fn realPath(io: std.Io, a: Allocator, p: []const u8) RealPathScan {
 fn symlinkTrap(io: std.Io, a: Allocator, root_hint: []const u8, p: PathView) TrapScan {
     switch (resolvePhysical(io, a, p)) {
         .oom => return .oom,
+        .denied => return .denied,
         .none => return .none,
         .resolved => |phys_c| {
             var phys = phys_c;
@@ -1366,6 +1381,7 @@ fn symlinkTrap(io: std.Io, a: Allocator, root_hint: []const u8, p: PathView) Tra
             };
             const root: []const u8 = switch (root_c) {
                 .resolved => |*b| b.items,
+                .denied => return .denied,
                 // root must resolve; a failure denies (fail closed) below.
                 else => return .oom,
             };
@@ -1384,6 +1400,7 @@ fn symlinkTrap(io: std.Io, a: Allocator, root_hint: []const u8, p: PathView) Tra
 const TrapScan = union(enum) {
     none,
     oom,
+    denied,
     trap: struct { given: PathBuf, on_disk: PathBuf },
 };
 
@@ -1557,7 +1574,7 @@ fn isProtected(a: Allocator, abs: PathView, kabli_home: ?PathView) bool {
             defer bb.deinit(a);
             break :blk a.dupe(u8, bb.items) catch return true;
         },
-        .oom => return true,
+        .oom, .denied => return true,
     };
     defer a.free(nbuf);
     if (hasVcsComponent(nbuf)) return true;
@@ -1569,7 +1586,7 @@ fn isProtected(a: Allocator, abs: PathView, kabli_home: ?PathView) bool {
             defer bb.deinit(a);
             break :blk a.dupe(u8, bb.items) catch return true;
         },
-        .oom => return true,
+        .oom, .denied => return true,
     };
     defer a.free(hbuf);
     return pathPrefixMatchFold(hbuf, nbuf);
@@ -1780,6 +1797,10 @@ fn checkOneToolVerdict(self: *const Policy, tool: []const u8, cwd: PathView, pat
         const root_hint: []const u8 = self.root_canon orelse cwd;
         switch (symlinkTrap(proc_io, self.a, root_hint, path)) {
             .oom => return ToolVerdict.deny(.{ .oom_deny = "the symlink-trap resolution" }),
+            .denied => {
+                const owned = self.a.dupe(u8, path) catch return ToolVerdict.deny(.{ .oom_deny = "the symlink-trap resolution" });
+                return ToolVerdict.deny(.{ .permission_denied = owned });
+            },
             .none => {},
             .trap => |t| {
                 // free the WHOLE allocation (allocatedSlice) — freeing the
@@ -2963,6 +2984,9 @@ pub fn howToFileTool(self: *const Policy, a: Allocator, tool: []const u8, path: 
             .oom_deny => |what| try ans.print(
                 \\an allocation failed while {s}; the gate refuses rather than guess (retry, or free memory).
             , .{what}),
+            .permission_denied => |pp| try ans.print(
+                \\`{s}` cannot be resolved: a directory on the way is not readable or searchable by this process (permission denied).
+            , .{pp}),
             .rule_deny => |rd| try ans.print(
                 \\a tool_rule denies it (tool = {s}, path = {s}).
             , .{ rd.tool, rd.path orelse "*" }),
@@ -3744,6 +3768,46 @@ test "realPath is tri-state: existing resolves, absent is enoent (not a resoluti
         .enoent => {},
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "unreadable directory reports permission denied, not OOM" {
+    // An EACCES from realpath used to be reported as "an allocation failed
+    // while the symlink-trap resolution". It is a permission failure and the
+    // gate must say so (still fail closed).
+    if (std.c.getuid() == 0) return error.SkipZigTest;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var nb: [64]u8 = undefined;
+    const base = try std.fmt.bufPrint(&nb, "/tmp/kabli-perm-{d}", .{std.Thread.getCurrentId()});
+    cwd.deleteTree(io, base) catch {};
+    defer cwd.deleteTree(io, base) catch {};
+    try cwd.createDirPath(io, base);
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try cwd.createDirPath(io, try std.fmt.bufPrint(&pb, "{s}/locked", .{base}));
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&pb, "{s}/locked/x.c", .{base}), .data = "int x;" });
+    const canon = try cwd.realPathFileAlloc(io, base, std.heap.page_allocator);
+    defer std.heap.page_allocator.free(canon);
+    // remove search permission on the dir (0700 -> 0000)
+    var zb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const locked = try std.fmt.bufPrint(&zb, "{s}/locked", .{canon});
+    try std.Io.Dir.cwd().setFilePermissions(io, locked, .fromMode(0), .{});
+    defer std.Io.Dir.cwd().setFilePermissions(io, locked, .fromMode(0o755), .{}) catch {};
+
+    const cfg: PolicyCfg = .{ .tool_rules = &.{
+        .{ .tool = "*", .path = "/*", .decision = "allow" },
+    } };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pp = try Policy.init(arena.allocator(), cfg, false);
+    _ = pp.forExec(true);
+    pp.yolo = true;
+    var fb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const target = try std.fmt.bufPrint(&fb, "{s}/locked/x.c", .{canon});
+    const v = pp.checkToolVerdict("read_file", canon, &.{target});
+    try testing.expectEqual(Decision.deny, v.decision);
+    const r = v.reason orelse return error.TestUnexpectedResult;
+    try testing.expect(r == .permission_denied);
+    freeToolDeny(&pp, v.reason);
 }
 
 // Open shell mode (`shell = "open"`): the lift and its limits ----

@@ -879,6 +879,10 @@ pub fn denyMessage(a: Allocator, tool: []const u8, cwd: []const u8, reason: ?pol
             "{s}: blocked — an allocation failed while {s}.\n The gate refuses rather than guess; retry the call, or free memory.",
             .{ tool, what },
         ),
+        .permission_denied => |pp| return try a.print(
+            "{s}: blocked — permission denied: a directory on the way to `{s}` is not readable or searchable by this process.\n The gate refuses rather than guess; tell the operator to fix the path permissions (or use a path outside it).",
+            .{ tool, pp },
+        ),
         .unmatched_in_exec => |p| return try a.print(
             "{s}: blocked — no policy rule matches this path, and exec mode denies by default.\n path: {s} (working directory: {s})\n Add a [[policy.tool_rules]] entry with tool = \"{s}\", path = \"...\", decision = \"allow\", or rerun with --yolo --allow-unmatched.\n You cannot change policy: tell the user and stop.",
             .{ tool, p, cwd, tool },
