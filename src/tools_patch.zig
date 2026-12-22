@@ -195,7 +195,7 @@ pub fn parsePatch(
                 }
                 if (std.mem.startsWith(u8, l, "*** Move to")) {
                     err_msg.clearRetainingCapacity();
-                    err_msg.appendSlice(a, "`*** Move to` not supported by kabli v1") catch return error.OutOfMemory;
+                    err_msg.appendSlice(a, "`*** Move to` not supported by kabli v1 — use Delete File + Add File") catch return error.OutOfMemory;
                     return error.MoveToUnsupported;
                 }
                 if (std.mem.startsWith(u8, l, "-")) {
@@ -207,8 +207,15 @@ pub fn parsePatch(
                 } else if (l.len == 0) {
                     cur.append(a, .{ .ctx = "" }) catch return error.OutOfMemory;
                 } else {
-                    // stray line without prefix — treat as context
-                    cur.append(a, .{ .ctx = l }) catch return error.OutOfMemory;
+                    // a line with no -/+ prefix and no @@ header is not a
+                    // valid hunk line: reject rather than reinterpret it
+                    err_msg.clearRetainingCapacity();
+                    err_msg.print(
+                        a,
+                        "update {s}: unexpected line `{s}` — hunk lines start with ` `, `+`, `-` or `@@`",
+                        .{ path, headStr(l, 60) },
+                    ) catch return error.OutOfMemory;
+                    return error.UnexpectedLine;
                 }
             }
             if (cur.items.len != 0) {
@@ -224,8 +231,21 @@ pub fn parsePatch(
                 a.free(hunks_owned);
                 return error.OutOfMemory;
             };
+        } else {
+            // A blank line between operations is formatting and is skipped.
+            // Any other line — including an unknown `*** ` construct such as
+            // `*** End of File` outside an Update File — is rejected, never
+            // silently dropped: a rejected patch is recoverable, a silently
+            // misread one may not be.
+            if (t.len == 0) continue;
+            err_msg.clearRetainingCapacity();
+            err_msg.print(
+                a,
+                "unexpected line `{s}` outside a file operation — expected `*** Update File`, `*** Add File`, `*** Delete File` or `*** End Patch`",
+                .{headStr(line, 60)},
+            ) catch return error.OutOfMemory;
+            return error.UnexpectedLine;
         }
-        // any other `*** ` line inside the patch is ignored
     }
     // A patch that stops without its terminator was cut short — by the model
     // stopping early or by a transport that dropped the tail. Applying what
@@ -408,6 +428,38 @@ test "blank lines after the end of file marker are tolerated" {
     // the blank lines did not become content in any hunk
     try std.testing.expectEqual(@as(usize, 1), ops[0].update.hunks.len);
     try std.testing.expectEqual(@as(usize, 2), ops[0].update.hunks[0].lines.len);
+}
+
+test "top level end of file marker is rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msg: std.ArrayList(u8) = .empty;
+    const input =
+        "*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End of File\n*** End Patch\n";
+    try std.testing.expectError(error.UnexpectedLine, parsePatch(a, input, &msg));
+}
+
+test "stray unprefixed line in an update hunk is rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msg: std.ArrayList(u8) = .empty;
+    const input =
+        "*** Begin Patch\n*** Update File: a.txt\n@@\n old\nforgot the prefix\n*** End Patch\n";
+    try std.testing.expectError(error.UnexpectedLine, parsePatch(a, input, &msg));
+    try std.testing.expect(std.mem.indexOf(u8, msg.items, "hunk lines start with") != null);
+}
+
+test "move to error names the supported alternative" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msg: std.ArrayList(u8) = .empty;
+    const input =
+        "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+new\n*** End Patch\n";
+    try std.testing.expectError(error.MoveToUnsupported, parsePatch(a, input, &msg));
+    try std.testing.expect(std.mem.indexOf(u8, msg.items, "Delete File + Add File") != null);
 }
 
 test "parses three ops" {

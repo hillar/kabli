@@ -90,6 +90,8 @@ pub fn systemPromptMode(
         try w.writeAll("+added line\n");
         try w.writeAll("*** End Patch\n");
         try w.writeAll(" Also '*** Add File: path' with '+' lines, '*** Delete File: path'.\n");
+        try w.writeAll(" A last hunk may end with '*** End of File' to anchor it at the file end.\n");
+        try w.writeAll(" Not supported: '*** Move to', '*** Environment ID'.\n");
     } else if (on(tools, "write_file")) {
         try w.writeAll("- Use write_file to change files. It replaces the whole file: read the file first.\n");
     }
@@ -224,6 +226,8 @@ test "patch_block_only_with_apply_patch" {
     try testing.expect(std.mem.indexOf(u8, full, "*** Begin Patch") != null);
     try testing.expect(std.mem.indexOf(u8, full, " Also '*** Add File: path'") != null);
     try testing.expect(std.mem.indexOf(u8, full, " context line") != null);
+    try testing.expect(std.mem.indexOf(u8, full, "*** End of File") != null);
+    try testing.expect(std.mem.indexOf(u8, full, "Not supported: '*** Move to'") != null);
     const no_patch = [_][]const u8{"write_file"};
     const np = try systemPrompt(testing.allocator, "linux", &no_patch, &.{}, false);
     defer testing.allocator.free(np);
