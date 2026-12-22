@@ -326,7 +326,7 @@ pub fn ledger_section(a: Allocator, old: []const ChatMessage) !?[]u8 {
                         files.push(try a.dupe(u8, ledger_entry(&buf, p)));
                     }
                 } else if (std.mem.eql(u8, c.function.name, "apply_patch")) {
-                    if (try json_str(a, args, "patch")) |patch| {
+                    if (try json_str(a, args, "input")) |patch| {
                         var it = std.mem.splitScalar(u8, patch, '\n');
                         while (it.next()) |line| {
                             for ([_][]const u8{ "*** Add File: ", "*** Update File: ", "*** Delete File: " }) |op| {
@@ -746,7 +746,7 @@ test "ledger_section extracts write_file, apply_patch, shell, spills" {
     const msgs = [_]ChatMessage{
         ChatMessage.assistant(null, toolCalls(a, &[_]wire.ToolCall{
             .{ .id = "w", .function = .{ .name = "write_file", .arguments = "{\"path\":\"out.md\",\"content\":\"x\"}" } },
-            .{ .id = "p", .function = .{ .name = "apply_patch", .arguments = "{\"patch\":\"*** Add File: a.zig\\n+one\\n*** Update File: b.zig\\n\"}" } },
+            .{ .id = "p", .function = .{ .name = "apply_patch", .arguments = "{\"input\":\"*** Add File: a.zig\\n+one\\n*** Update File: b.zig\\n\"}" } },
             .{ .id = "s", .function = .{ .name = "shell", .arguments = "{\"command\":\"cargo test\"}" } },
             .{ .id = "s2", .function = .{ .name = "shell", .arguments = "{\"command\":\"cargo test\"}" } },
         })),
@@ -756,6 +756,22 @@ test "ledger_section extracts write_file, apply_patch, shell, spills" {
     try testing.expect(std.mem.indexOf(u8, sec, "files: out.md, a.zig, b.zig") != null);
     try testing.expect(std.mem.indexOf(u8, sec, "commands: cargo test ×2") != null);
     try testing.expect(std.mem.indexOf(u8, sec, "spill files: /tmp/spill-1.txt") != null);
+}
+
+test "an apply_patch tool call contributes its paths to the ledger summary" {
+    // the tool's argument object carries the patch under "input" (the tool
+    // schema and runOf read "input"); a ledger reader keyed on any other
+    // field silently drops every patched path from the fold summary.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = [_]ChatMessage{
+        ChatMessage.assistant(null, toolCalls(a, &[_]wire.ToolCall{
+            .{ .id = "p", .function = .{ .name = "apply_patch", .arguments = "{\"input\":\"*** Begin Patch\\n*** Add File: only.zig\\n+one\\n*** Update File: other.zig\\n@@\\n*** End Patch\\n\"}" } },
+        })),
+    };
+    const sec = (try ledger_section(a, &msgs)).?;
+    try testing.expect(std.mem.indexOf(u8, sec, "files: only.zig, other.zig") != null);
 }
 
 test "ledger_entry sanitizes control chars and cuts at 80 bytes" {

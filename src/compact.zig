@@ -17,7 +17,7 @@ const ChatMessage = wire.ChatMessage;
 // ledger_section, push_counted, ledger_entry.
 // Geometry seam: tool-call arguments are read as raw JSON text; a tiny
 // scanner pulls the one string field each of the three fixed shapes
-// carries ({"path":…}, {"patch":…}, {"command":…}) — no JSON dependency.
+// carries ({"path":…}, {"input":…}, {"command":…}) — no JSON dependency.
 
 /// Marker the tools module writes before a spill-file pointer inside a tool
 /// result: "[full output kept at <path> — <n> bytes; grep it for
@@ -178,7 +178,7 @@ pub fn ledger_section(
                         push_counted(&files, try ledger_entry(sa, p));
                     }
                 } else if (std.mem.eql(u8, c.function.name, "apply_patch")) {
-                    if (json_string_field(args, "patch")) |raw| {
+                    if (json_string_field(args, "input")) |raw| {
                         const patch = try decode_json_string(sa, raw);
                         var it = std.mem.splitScalar(u8, patch, '\n');
                         while (it.next()) |line| {
@@ -266,7 +266,7 @@ test "the machine ledger names files commands and spill files" {
     const old = [_]ChatMessage{
         asst_calls(&[_]wire.ToolCall{
             .{ .id = "c0", .function = .{ .name = "write_file", .arguments = "{\"path\":\"src/a.rs\",\"content\":\"x\"}" } },
-            .{ .id = "c1", .function = .{ .name = "apply_patch", .arguments = "{\"patch\":\"*** Begin Patch\\n*** Add File: new.md\\n+hi\\n*** Update File: src/a.rs\\n@@\\n*** End Patch\\n\"}" } },
+            .{ .id = "c1", .function = .{ .name = "apply_patch", .arguments = "{\"input\":\"*** Begin Patch\\n*** Add File: new.md\\n+hi\\n*** Update File: src/a.rs\\n@@\\n*** End Patch\\n\"}" } },
             .{ .id = "c2", .function = .{ .name = "shell", .arguments = "{\"command\":\"cargo test --locked\"}" } },
             .{ .id = "c3", .function = .{ .name = "shell", .arguments = "{\"command\":\"cargo test --locked\"}" } },
             .{ .id = "c4", .function = .{ .name = "shell", .arguments = "{\"command\":\"git status\"}" } },
