@@ -20,6 +20,7 @@ pub const PatchError = error{
     NoOps,
     AddLineNeedsPlus,
     MoveToUnsupported,
+    UnexpectedLine,
     OutOfMemory,
 };
 
@@ -40,6 +41,7 @@ pub const HL = union(enum) {
 /// Hunk
 pub const Hunk = struct {
     lines: []const HL = &.{},
+    eof: bool = false,
 
     pub fn isEmpty(self: *const Hunk) bool {
         return self.lines.len == 0;
@@ -111,7 +113,6 @@ pub fn parsePatch(
             ended = true;
             break;
         }
-        if (std.mem.eql(u8, t, "*** End of File")) continue;
         if (std.mem.startsWith(u8, line, "*** Add File: ")) {
             const path = std.mem.trim(u8, line["*** Add File: ".len..], " \t\r");
             var content: std.ArrayList([]const u8) = .empty;
@@ -149,6 +150,11 @@ pub fn parsePatch(
             errdefer hunks.deinit(a);
             var cur: std.ArrayList(HL) = .empty;
             errdefer cur.deinit(a);
+            // The EOF marker closes the final hunk of this Update File: after it
+            // only blank lines and the operation's own terminators are legal, so
+            // no hunk can follow an EOF-anchored one.
+            const HunkState = enum { normal, after_eof };
+            var hstate: HunkState = .normal;
             while (i < lines.items.len and
                 !std.mem.startsWith(u8, lines.items[i], "*** Add File") and
                 !std.mem.startsWith(u8, lines.items[i], "*** Delete File") and
@@ -157,6 +163,28 @@ pub fn parsePatch(
             {
                 const l = lines.items[i];
                 i += 1;
+                const lt = std.mem.trim(u8, l, " \t\r");
+                if (hstate == .after_eof) {
+                    if (lt.len == 0) continue;
+                    err_msg.clearRetainingCapacity();
+                    err_msg.print(
+                        a,
+                        "`*** End of File` must end the update — got `{s}` after it",
+                        .{headStr(l, 60)},
+                    ) catch return error.OutOfMemory;
+                    return error.UnexpectedLine;
+                }
+                if (std.mem.eql(u8, lt, "*** End of File")) {
+                    if (cur.items.len == 0) {
+                        err_msg.clearRetainingCapacity();
+                        err_msg.appendSlice(a, "`*** End of File` with no hunk lines before it") catch return error.OutOfMemory;
+                        return error.UnexpectedLine;
+                    }
+                    hunks.append(a, .{ .lines = cur.toOwnedSlice(a) catch return error.OutOfMemory, .eof = true }) catch return error.OutOfMemory;
+                    cur = .empty;
+                    hstate = .after_eof;
+                    continue;
+                }
                 if (std.mem.startsWith(u8, l, "@@")) {
                     // text after @@ (function hint) is ignored — drifts too often
                     if (cur.items.len != 0) {
@@ -320,6 +348,66 @@ test "add file lines must carry a plus" {
     const ops = try parsePatch(a, ok, &msg);
     try std.testing.expectEqualStrings("# t", ops[0].add.lines[0]);
     try std.testing.expectEqualStrings("+*** not a marker", ops[0].add.lines[1]);
+}
+
+test "end of file marker closes the hunk and is not content" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msg: std.ArrayList(u8) = .empty;
+    const input =
+        "*** Begin Patch\n" ++
+        "*** Update File: a.txt\n@@\n old\n-replace me\n+new\n*** End of File\n*** End Patch\n";
+    const ops = try parsePatch(a, input, &msg);
+    try std.testing.expectEqual(@as(usize, 1), ops.len);
+    const h = ops[0].update.hunks[0];
+    try std.testing.expect(h.eof);
+    const nd = try h.needle(a);
+    try std.testing.expectEqual(@as(usize, 2), nd.len);
+    try std.testing.expectEqualStrings("old", nd[0]);
+    try std.testing.expectEqualStrings("replace me", nd[1]);
+}
+
+test "end of file marker needs a preceding hunk" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msg: std.ArrayList(u8) = .empty;
+    const input =
+        "*** Begin Patch\n*** Update File: a.txt\n@@\n*** End of File\n*** End Patch\n";
+    try std.testing.expectError(error.UnexpectedLine, parsePatch(a, input, &msg));
+}
+
+test "nothing may follow an end of file marker" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msg: std.ArrayList(u8) = .empty;
+    // a second hunk after an EOF-marked hunk is contradictory: the first
+    // claims to anchor at the file end, so no hunk can come after it
+    const input =
+        "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End of File\n" ++
+        "@@\n-more\n+less\n*** End Patch\n";
+    try std.testing.expectError(error.UnexpectedLine, parsePatch(a, input, &msg));
+    try std.testing.expect(std.mem.indexOf(u8, msg.items, "must end the update") != null);
+    // a second marker is also not allowed
+    msg.clearRetainingCapacity();
+    const dup = "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End of File\n*** End of File\n*** End Patch\n";
+    try std.testing.expectError(error.UnexpectedLine, parsePatch(a, dup, &msg));
+}
+
+test "blank lines after the end of file marker are tolerated" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msg: std.ArrayList(u8) = .empty;
+    const input =
+        "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End of File\n\n\n*** End Patch\n";
+    const ops = try parsePatch(a, input, &msg);
+    try std.testing.expect(ops[0].update.hunks[0].eof);
+    // the blank lines did not become content in any hunk
+    try std.testing.expectEqual(@as(usize, 1), ops[0].update.hunks.len);
+    try std.testing.expectEqual(@as(usize, 2), ops[0].update.hunks[0].lines.len);
 }
 
 test "parses three ops" {
@@ -511,7 +599,24 @@ pub fn applyOps(a: Allocator, io: std.Io, root: []const u8, ops: []const Op, rea
                     if (h.isEmpty()) continue;
                     const needle = try h.needle(a);
                     var starts = try findAll(a, lines.items, needle, cursor);
-                    if (starts.len == 0) starts = try findAll(a, lines.items, needle, 0);
+                    if (h.eof) {
+                        // `*** End of File` narrows the match to the file tail:
+                        // filter to the single candidate ending at the last line.
+                        // No retry-at-0 and no fallback elsewhere — an EOF-anchored
+                        // hunk either matches exactly at the end or fails.
+                        var eof_starts: std.ArrayList(usize) = .empty;
+                        for (starts) |st| {
+                            if (st + needle.len == lines.items.len) eof_starts.append(a, st) catch return error.OutOfMemory;
+                        }
+                        a.free(starts);
+                        starts = eof_starts.toOwnedSlice(a) catch return error.OutOfMemory;
+                        if (starts.len == 0) {
+                            const want = try std.mem.join(a, "\\n", needle);
+                            return fails(a, "update {s}: hunk {d} not found at end of file (wanted `{s}` ending at line {d})", .{ up.path, hi + 1, want, lines.items.len + 1 });
+                        }
+                    } else if (starts.len == 0) {
+                        starts = try findAll(a, lines.items, needle, 0);
+                    }
                     if (starts.len == 0) {
                         const want = try std.mem.join(a, "\\n", needle);
                         return fails(a, "update {s}: hunk {d} not found (wanted `{s}` at/after line {d})", .{ up.path, hi + 1, want, cursor + 1 });
@@ -793,4 +898,91 @@ test "applyOps update on a FIFO fails bounded (round-5)" {
         .err => |e| try testing.expect(std.mem.indexOf(u8, e, "not a regular file") != null),
         .ok => return error.TestUnexpectedResult,
     }
+}
+
+test "end of file hunk matches only at the file tail" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const tn = try tmp.dir.realPath(std.testing.io, &tbuf);
+    const root = try a.dupe(u8, tbuf[0..tn]);
+    // the same text appears at the top and at the bottom; EOF anchoring must
+    // pick the bottom one, never the earlier copy
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "e.txt", .data = "tail\nmiddle\ntail\n" });
+    const input =
+        "*** Begin Patch\n*** Update File: e.txt\n@@\n-tail\n+TAIL\n*** End of File\n*** End Patch\n";
+    var pmsg: std.ArrayList(u8) = .empty;
+    const ops = try parsePatch(a, input, &pmsg);
+    const res = try applyOps(a, std.testing.io, root, ops, 1_000_000);
+    try std.testing.expect(res == .ok);
+    const out = try tmp.dir.readFileAlloc(std.testing.io, "e.txt", a, .limited(64));
+    try std.testing.expectEqualStrings("tail\nmiddle\nTAIL\n", out);
+}
+
+test "end of file hunk fails when the text is not the tail" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const tn = try tmp.dir.realPath(std.testing.io, &tbuf);
+    const root = try a.dupe(u8, tbuf[0..tn]);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "m.txt", .data = "head\nbody\ntail\n" });
+    const input =
+        "*** Begin Patch\n*** Update File: m.txt\n@@\n-body\n+BODY\n*** End of File\n*** End Patch\n";
+    var pmsg: std.ArrayList(u8) = .empty;
+    const ops = try parsePatch(a, input, &pmsg);
+    const res = try applyOps(a, std.testing.io, root, ops, 1_000_000);
+    try std.testing.expect(res == .err);
+    try std.testing.expect(std.mem.indexOf(u8, res.err, "end of file") != null);
+    // the file is untouched
+    const out = try tmp.dir.readFileAlloc(std.testing.io, "m.txt", a, .limited(64));
+    try std.testing.expectEqualStrings("head\nbody\ntail\n", out);
+}
+
+test "end of file hunk on a file without trailing newline" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const tn = try tmp.dir.realPath(std.testing.io, &tbuf);
+    const root = try a.dupe(u8, tbuf[0..tn]);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "n.txt", .data = "one\ntwo" });
+    const input =
+        "*** Begin Patch\n*** Update File: n.txt\n@@\n-two\n+TWO\n*** End of File\n*** End Patch\n";
+    var pmsg: std.ArrayList(u8) = .empty;
+    const ops = try parsePatch(a, input, &pmsg);
+    const res = try applyOps(a, std.testing.io, root, ops, 1_000_000);
+    try std.testing.expect(res == .ok);
+    const out = try tmp.dir.readFileAlloc(std.testing.io, "n.txt", a, .limited(64));
+    try std.testing.expectEqualStrings("one\nTWO", out);
+}
+
+test "end of file hunk as the last of several hunks" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const tn = try tmp.dir.realPath(std.testing.io, &tbuf);
+    const root = try a.dupe(u8, tbuf[0..tn]);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "k.txt", .data = "a\nb\nc\nd\n" });
+    const input =
+        "*** Begin Patch\n*** Update File: k.txt\n@@\n a\n-b\n+B\n@@\n d\n+e\n*** End of File\n*** End Patch\n";
+    var pmsg: std.ArrayList(u8) = .empty;
+    const ops = try parsePatch(a, input, &pmsg);
+    try std.testing.expectEqual(@as(usize, 2), ops[0].update.hunks.len);
+    try std.testing.expect(!ops[0].update.hunks[0].eof);
+    try std.testing.expect(ops[0].update.hunks[1].eof);
+    const res = try applyOps(a, std.testing.io, root, ops, 1_000_000);
+    try std.testing.expect(res == .ok);
+    const out = try tmp.dir.readFileAlloc(std.testing.io, "k.txt", a, .limited(64));
+    try std.testing.expectEqualStrings("a\nB\nc\nd\ne\n", out);
 }
