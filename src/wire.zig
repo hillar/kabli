@@ -349,6 +349,29 @@ const DeltaToolFn = struct {
     arguments: ?[]const u8 = null, // optional with default
 };
 
+/// Upper bound on a streamed tool-call `index`. `AssistantAcc.apply` grows
+/// `calls` up to the index, so an absurd peer value (a routing proxy's bug,
+/// not a real server's) would allocate unboundedly. A real turn never has
+/// anywhere near this many tool calls in flight.
+const tool_index_max: usize = 1024;
+
+/// Peer-supplied JSON integer → non-negative u64, or null when negative.
+/// `std.json.Value.integer` is i64 and a bare `@intCast` into u64 traps
+/// ("integer does not fit in destination type") and aborts the whole run;
+/// a malformed counter is dropped (left at its default), never fatal.
+fn nonNegU64(v: i64) ?u64 {
+    return if (v < 0) null else @intCast(v);
+}
+
+/// Peer-supplied tool-call index → usize clamped to `tool_index_max`.
+/// Negative is treated as absent (null), which `apply` already defines as
+/// "append in arrival order"; a huge value is clamped so it cannot amplify
+/// allocations.
+fn toolIndexOf(v: i64) ?usize {
+    if (v < 0) return null;
+    return @intCast(@min(@as(u64, @intCast(v)), tool_index_max));
+}
+
 const DeltaToolCall = struct {
     /// Optional, not merely defaulted. This was the only field in
     /// the whole parse surface without field defaults, so a chunk whose
@@ -746,7 +769,7 @@ fn parseDelta(a: Allocator, v: std.json.Value) Allocator.Error!Delta {
                 const to = tc_v.object;
                 var tc = DeltaToolCall{};
                 if (to.get("index")) |ix| {
-                    if (ix == .integer) tc.index = @intCast(ix.integer);
+                    if (ix == .integer) tc.index = toolIndexOf(ix.integer);
                 }
                 if (to.get("id")) |idv| {
                     if (idv == .string) tc.id = try a.dupe(u8, idv.string);
@@ -777,16 +800,20 @@ fn parseUsage(v: std.json.Value) Allocator.Error!Usage {
     const o = v.object;
     var u = Usage{};
     if (o.get("prompt_tokens")) |t| {
-        if (t == .integer) u.prompt_tokens = @intCast(t.integer);
+        if (t == .integer) if (nonNegU64(t.integer)) |n| {
+            u.prompt_tokens = n;
+        };
     }
     if (o.get("completion_tokens")) |t| {
-        if (t == .integer) u.completion_tokens = @intCast(t.integer);
+        if (t == .integer) if (nonNegU64(t.integer)) |n| {
+            u.completion_tokens = n;
+        };
     }
     if (o.get("total_tokens")) |t| {
-        if (t == .integer) u.total_tokens = @intCast(t.integer);
+        if (t == .integer) u.total_tokens = nonNegU64(t.integer);
     }
     if (o.get("prompt_cache_hit_tokens")) |t| {
-        if (t == .integer) u.prompt_cache_hit_tokens = @intCast(t.integer);
+        if (t == .integer) u.prompt_cache_hit_tokens = nonNegU64(t.integer);
     }
     if (o.get("time_to_first_token")) |t| {
         if (t == .float) u.time_to_first_token = t.float;
@@ -796,7 +823,7 @@ fn parseUsage(v: std.json.Value) Allocator.Error!Usage {
         if (t == .object) {
             var pd = PromptDetails{};
             if (t.object.get("cached_tokens")) |ct| {
-                if (ct == .integer) pd.cached_tokens = @intCast(ct.integer);
+                if (ct == .integer) pd.cached_tokens = nonNegU64(ct.integer);
             }
             u.prompt_tokens_details = pd;
         }
@@ -805,7 +832,7 @@ fn parseUsage(v: std.json.Value) Allocator.Error!Usage {
         if (t == .object) {
             var cd = CompletionDetails{};
             if (t.object.get("reasoning_tokens")) |rt| {
-                if (rt == .integer) cd.reasoning_tokens = @intCast(rt.integer);
+                if (rt == .integer) cd.reasoning_tokens = nonNegU64(rt.integer);
             }
             u.completion_tokens_details = cd;
         }
@@ -1121,6 +1148,54 @@ test "time to first token rides out of one usage frame" {
     defer acc.deinit(a);
     try testing.expect(!try feedLine(a, "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"time_to_first_token\":0.25}}", &acc));
     try testing.expectEqual(@as(?f64, 0.25), acc.usage.?.time_to_first_token);
+}
+
+test "negative usage counters are dropped, never trapped" {
+    // red state: a negative token count from the server hit a bare
+    // `@intCast` into u64 and aborted the whole run with "integer does not
+    // fit in destination type". A bad counter is left at its default.
+    const a = testing.allocator;
+    var acc = AssistantAcc{};
+    defer acc.deinit(a);
+    try testing.expect(!try feedLine(a, "data: {\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":-5,\"total_tokens\":-3,\"prompt_cache_hit_tokens\":-9,\"prompt_tokens_details\":{\"cached_tokens\":-2},\"completion_tokens_details\":{\"reasoning_tokens\":-4}}}", &acc));
+    const u = acc.usage.?;
+    try testing.expectEqual(@as(u64, 0), u.prompt_tokens);
+    try testing.expectEqual(@as(u64, 0), u.completion_tokens);
+    try testing.expect(u.total_tokens == null);
+    try testing.expect(u.prompt_cache_hit_tokens == null);
+    try testing.expect(u.prompt_tokens_details.?.cached_tokens == null);
+    try testing.expect(u.completion_tokens_details.?.reasoning_tokens == null);
+}
+
+test "negative tool index does not trap and appends" {
+    // red state: a negative tool-call index hit a bare `@intCast` into usize.
+    // Now it is treated as absent, which appends in arrival order.
+    const a = testing.allocator;
+    var acc = AssistantAcc{};
+    defer acc.deinit(a);
+    try testing.expect(!try feedLine(a, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":-1,\"id\":\"c1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}", &acc));
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const m = try acc.finish(arena.allocator());
+    const calls = m.tool_calls orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("shell", calls[0].function.name);
+}
+
+test "a huge tool index is clamped and cannot amplify allocation" {
+    // a routing proxy spelling index=10_000_000 would otherwise grow
+    // AssistantAcc.calls to 10M empty entries; the index is capped.
+    const a = testing.allocator;
+    var acc = AssistantAcc{};
+    defer acc.deinit(a);
+    try testing.expect(!try feedLine(a, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":10000000,\"id\":\"c1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}", &acc));
+    try testing.expect(acc.calls.items.len <= tool_index_max + 1);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const m = try acc.finish(arena.allocator());
+    const calls = m.tool_calls orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("shell", calls[0].function.name);
 }
 
 test "totals sum reasoning and total across calls" {
