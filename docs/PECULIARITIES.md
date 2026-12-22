@@ -93,7 +93,15 @@ The prompt starts with a fixed text:
 
 Then kabli adds one line for each capability:
 
-- With `apply_patch`: the patch format and the patch rules.
+- With `apply_patch`: the patch format and the patch rules. The grammar is
+  the codex-style subset kabli accepts: `*** Add File:`, `*** Delete File:`,
+  `*** Update File:` (with `@@` hunks and ` `, `+`, `-` lines), an optional
+  `*** End of File` closing the final hunk to anchor it at the file end, and
+  `*** End Patch`. `*** Move to` and `*** Environment ID` are not supported;
+  `@@ <hint>` text is ignored. The parser never silently reinterprets an
+  unknown line as content: unknown constructs and stray unprefixed lines are
+  errors. Whether a different grammar would produce better model edits is a
+  deferred design question, not something kabli optimizes for today.
 - With `write_file` and no `apply_patch`: "Use write_file to change files."
 - With a write tool: "Read a file before you change it."
 - With `shell`: the shell keeps the directory and exports between calls.

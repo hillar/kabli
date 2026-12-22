@@ -8,6 +8,14 @@
 //! `Op`/`HL` own Strings → slices into the caller's patch text where the
 //! code only trimmed/copied (R1); `parse_patch` results are valid as
 //! long as `input` is. apply_ops copies what it writes.
+//! Grammar note: the parser never silently reinterprets malformed input as
+//! valid input — a rejected patch is recoverable, a patch applied at an
+//! unintended location may not be. Unknown `*** ` lines are errors (only a
+//! blank line between operations is skipped), and a hunk line must start
+//! with ` `, `+`, `-` or `@@`. `*** End of File` closes the final hunk of
+//! an `Update File` and anchors its match at the file's last line; nothing
+//! may follow it but blank lines and the operation's terminator. `@@ <hint>`
+//! text is ignored.
 
 const std = @import("std");
 const wire = @import("wire.zig");
