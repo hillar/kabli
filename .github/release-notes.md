@@ -1,3 +1,10 @@
+## What changed in v0.1.4
+
+- `apply_patch`: `*** End of File` now closes the final hunk and anchors its match at the file's last line. An EOF-marked hunk matches only at the file tail (a text that is not the tail fails with a "not found at end of file" error); nothing but blank lines and the operation's terminator may follow the marker. Unknown constructs are no longer silently reinterpreted or skipped: unknown top-level lines, stray unprefixed hunk lines and misplaced markers are named `UnexpectedLine` errors; `*** Move to`'s error suggests `Delete File` + `Add File`; `@@ <hint>` text stays ignored. The system prompt states the marker and the unsupported constructs (`*** Move to`, `*** Environment ID`). `docs/PECULIARITIES.md` records the accepted grammar and the rule that a rejected patch is recoverable while a silently misread one may not.
+- Compaction ledger: `apply_patch` tool-call arguments are read under the tool's `input` key, so patched paths reach the fold summary again.
+- Wire parsing: negative token counters are dropped (left at their default) and a tool-call `index` is clamped to 1024 instead of hitting a trapping integer cast — fixes the "integer does not fit in destination type" crash on malformed server data.
+- Policy: an unreadable directory on the way (EACCES) is reported as `permission_denied`, not as an allocation failure; it still fails closed.
+
 ## What changed in v0.1.3
 
 - Time limit soft note: the note now fires at `min(80 %, limit − 2·reserve)` when the limit is at least 30 s, so at least one reserve of work time remains after it. Before, for limits of 30 to 150 s the 80 % point was the work stop itself, and the note went out back to back with the final report request. The number `N` in the note is the time to the work deadline. If the work deadline has already passed, the note is not sent.
